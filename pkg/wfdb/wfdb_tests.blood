@@ -78,3 +78,26 @@ test "huge header num_samples fails closed without overflow trap" {
     let res = try decode_channel_physical(hdr, raw.view_of(), 0u64)
     assert res is .Err(.TruncatedData { .. })
 }
+
+test "header baseline integer overflow returns InvalidHeader error" {
+    let pos_res = try parse_header("ovf 1 250 10\novf.dat 212 400(99999999999999999999)/mV\n")
+    assert pos_res is .Err(.InvalidHeader { .. })
+    let neg_res = try parse_header("ovf 1 250 10\novf.dat 212 400(-99999999999999999999)/mV\n")
+    assert neg_res is .Err(.InvalidHeader { .. })
+}
+
+test "extreme i64 min and max baselines decode without overflow trap" {
+    let min_hdr = parse_header("min 1 250 1\nmin.dat 16 400(-9223372036854775808)/mV\n")?
+    let zero_raw: Vec<u8> = [0u8, 0u8]
+    let min_phys = decode_channel_physical(min_hdr, zero_raw.view_of(), 0u64)?
+    assert min_phys.len() == 1u64
+    assert std.f64.is_finite(min_phys[0u64])
+    assert min_phys[0u64] > 0.0
+
+    let max_hdr = parse_header("max 1 250 1\nmax.dat 16 400(9223372036854775807)/mV\n")?
+    let neg2_raw: Vec<u8> = [254u8, 255u8]
+    let max_phys = decode_channel_physical(max_hdr, neg2_raw.view_of(), 0u64)?
+    assert max_phys.len() == 1u64
+    assert std.f64.is_finite(max_phys[0u64])
+    assert max_phys[0u64] < 0.0
+}

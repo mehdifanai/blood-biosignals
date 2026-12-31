@@ -6,7 +6,7 @@
   <img src="docs/assets/logo-dark.svg" alt="blood-biosignals" width="440" />
 </picture>
 
-A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package workspace shipping **six zero-capability (`caps: []`)** biosignal, neuroimaging, motion-capture, biostatistics, and statistical disclosure control packages — compiled to a single **`0`-import WebAssembly module (`119.8 KiB` Brotli, `6` C-ABI exports)** and a native CLI with zero `std.os.Libc` dependencies.
+A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package workspace shipping **six zero-capability (`caps: []`)** biosignal, neuroimaging, motion-capture, biostatistics, and statistical disclosure control packages — compiled to a single **`0`-import WebAssembly module (`119.7 KiB` Brotli, `6` C-ABI exports)** and a native CLI with zero `std.os.Libc` dependencies.
 
 [Live WASM Studio](https://mehdifanai.github.io/blood-biosignals/) · [Packages](#packages) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -22,7 +22,7 @@ A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package workspace shipp
 </div>
 
 > [!NOTE]
-> **Pre-alpha (`v0.1.0` on Blood `v0.0.28`).** All packages, tests, benchmarks, and interactive studio presets use **100% synthetic data (zero PHI/DUA data)**. Statistical, ECG/HRV, BIDS, XDF, and C3D outputs are **research-only and non-diagnostic** — not medical devices and not a substitute for institutional biostatistical, HIPAA, or legal review.
+> **Pre-alpha (`v0.1.0` on Blood `v0.0.28`).** All packages, tests, benchmarks, and interactive studio presets use **100% synthetic data (zero PHI/DUA data)**. Statistical, ECG/HRV, BIDS, XDF, and C3D outputs are **research-only and non-diagnostic** — not medical devices and not a substitute for institutional biostatistical, HIPAA, or legal review. `blood_sdc` Laplace noise uses deterministic **non-CSPRNG SplitMix64** for reproducible testing and demos and must be paired with a CSPRNG layer for production differential privacy.
 
 ---
 
@@ -32,7 +32,7 @@ Every library package declares `caps: []` (zero host filesystem, network, proces
 
 | Package | Path | Key Capabilities | Install |
 | --- | --- | --- | --- |
-| **`blood_sdc`** | `pkg/sdc` | `linear struct EpsilonBudget` (compile-time single-use DP budget), primary `(0, k]` & complementary suppression, `(n, k)`-dominance & `p%`-rule, fixed-point algebraic back-calculation leak auditor, 120-trial zero-reconstruction proof | `blood pkg add github:mehdifanai/blood-biosignals@v0.1.0 --path pkg/sdc` |
+| **`blood_sdc`** | `pkg/sdc` | `linear struct EpsilonBudget` (compile-time single-use DP budget), primary `(0, k]` & complementary suppression, `(n, k)`-dominance & `p%`-rule, fixed-point algebraic back-calculation leak auditor, 120-trial zero-reconstruction proof, deterministic non-CSPRNG SplitMix64 Laplace noise (pair with CSPRNG for production DP) | `blood pkg add github:mehdifanai/blood-biosignals@v0.1.0 --path pkg/sdc` |
 | **`blood_biostat`** | `pkg/biostat` | Exact 2x2 Fisher test, CMH stratified OR & Robins-Breslow-Greenland CI, Wilson & exact Clopper-Pearson binomial CIs, Kaplan-Meier + Greenwood SE + Mantel-Cox Log-Rank, Fixed / DerSimonian-Laird / REML meta-analysis (`Q`, `I^2`, `tau^2`), VanderWeele E-values | `blood pkg add github:mehdifanai/blood-biosignals@v0.1.0 --path pkg/biostat` |
 | **`blood_bids`** | `pkg/bids` | `FsTreeCap` algebraic effect (`MemFsTree` layer), `dataset_description.json`, entity grammar & canonical ordering (MRI/EEG/iEEG/MEG/Motion), hierarchical JSON sidecar inheritance, cross-file TSV integrity (`participants`/`events`/`channels`/`electrodes`) | `blood pkg add github:mehdifanai/blood-biosignals@v0.1.0 --path pkg/bids` |
 | **`blood_wfdb`** | `pkg/wfdb` | `.hea` header parser, `.dat` Format 16 (LE), Format 212 (packed 12-bit), Format 61 (BE) codecs, MIT `.atr` annotation decoder (`SKIP` + `AUX`), Pan-Tompkins-style QRS R-peak detector, HRV (`HR`, `SDNN`, `RMSSD`, `pNN50`) | `blood pkg add github:mehdifanai/blood-biosignals@v0.1.0 --path pkg/wfdb` |
@@ -49,7 +49,7 @@ Workspace siblings:
 
 Measured on `Windows x64` (Blood `v0.0.28`, Node.js `v24.24.0`, Python `3.15.3`, `1,000` iterations, synthetic payloads). Full details and scripts live in [bench/README.md](bench/README.md).
 
-- **Zero-import WASM size:** `321,079 B` raw (`313.6 KiB`) · `148,304 B` gzip (`144.8 KiB`) · **`122,659 B` Brotli (`119.8 KiB`)** across all 6 packages (`34/34` `verify_wasm.mjs` checks passed).
+- **Zero-import WASM size:** `321,189 B` raw (`313.7 KiB`) · `148,410 B` gzip (`144.9 KiB`) · **`122,579 B` Brotli (`119.7 KiB`)** across all 6 packages (`35/35` `verify_wasm.mjs` checks passed).
 - **Numerical parity (`bench/peer_py.py`):** **`0.0` max absolute delta** across `fisher_exact`, `cmh_rbg`, `wilson_ci`, `clopper_pearson_ci`, `km_logrank`, `meta_reml`, and `e_value` vs independent pure-Python reference math.
 
 | Workload | Blood WASM (`0` imports) | Node.js `v24.24.0` (V8 JIT) | Python `3.15.3` (stdlib) | Native CLI Cold Start |
@@ -64,7 +64,7 @@ Measured on `Windows x64` (Blood `v0.0.28`, Node.js `v24.24.0`, Python `3.15.3`,
 ## Quick Start
 
 ```bash
-# 1. Check, lint, and run all 36 unit + pkg/verify property tests
+# 1. Check, lint, and run all 38 unit + pkg/verify property tests
 blood --db .blood-db check --all-errors
 blood --db .blood-db lint
 blood --db .blood-db test --release

@@ -6,7 +6,7 @@
   --text-muted: #b3aba2;
   --border-subtle: #2e2a27;
   --accent: #e02845;
-  --accent-hover: #f23c59;
+  --accent-hover: #a8112b;
   --accent-text: #ff7a8d;
   --ok-text: #6de0a8;
   --ok-bg: #12291e;
@@ -576,6 +576,10 @@ h3 {
   font-size: 0.84rem;
   color: var(--text-muted);
   text-wrap: pretty;
+}
+
+.panel-foot {
+  border-top: 1px solid var(--border-subtle);
 }
 
 .footer {

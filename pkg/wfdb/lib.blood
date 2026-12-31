@@ -66,7 +66,7 @@ pub struct EcgAnalysis {
 // 1. `.hea` Header Parser
 // ============================================================================
 
-priv fn parse_gain_baseline_units(tok: str) -> (f64, i64, str) {
+priv fn parse_gain_baseline_units(tok: str) -> (f64, i64, str) fails { WfdbError } {
     // Pattern: gain[(baseline)][/units]
     let units = "mV"
     let base_part = tok.clone()
@@ -81,7 +81,7 @@ priv fn parse_gain_baseline_units(tok: str) -> (f64, i64, str) {
         if rp > lp + 1u64 {
             baseline = std.num.parse_i64(base_part[lp + 1u64..rp]) catch {
                 std.Malformed { .. } => 0i64
-                std.Overflow { .. } => 0i64
+                std.Overflow { .. } => fail .InvalidHeader { detail: "baseline overflow in signal line" }
             }
         }
         gain_part = base_part[0u64..lp].clone()
@@ -162,7 +162,7 @@ pub fn parse_header(text: str) -> WfdbHeader fails { WfdbError } {
             _ => fail .InvalidHeader { detail: "invalid format code in signal line" }
         }
         let (gain, baseline, units): (f64, i64, str) = if toks.len() >= 3u64 {
-            parse_gain_baseline_units(toks[2u64])
+            parse_gain_baseline_units(toks[2u64])?
         } else {
             (200.0f64, 0i64, "mV")
         }
@@ -365,7 +365,7 @@ pub fn decode_channel_physical(
     for i in 0u64..n_ch {
         let idx = i * header.num_signals + channel
         let dig = all_dig[idx].to_i64()
-        phys.push((dig - spec.baseline).to_f64() / spec.gain)
+        phys.push((dig.to_f64() - spec.baseline.to_f64()) / spec.gain)
     }
     phys
 }

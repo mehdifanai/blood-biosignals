@@ -166,6 +166,8 @@ const bioBadK = callJson("biostat_compute", { op: "binomial", k: "oops", n: 10 }
 const bioBigMeta = callJson("biostat_compute", { op: "meta", studies: [{ yi: 0, vi: 1 }, { yi: 100, vi: 1 }] });
 const bidsNull = callJson("bids_validate", { files: { "dataset_description.json": "null", "sub-01/eeg/sub-01_task-r_events.tsv": "onset\tduration\n0\tNaN\n" } });
 const wfdbHuge = callJson("wfdb_analyze", { hea: "h 1 250 18446744073709551615\nh.dat 212 400/mV\n", dat_b64: "AAAA" });
+const wfdbBaseOvf = callJson("wfdb_analyze", { hea: "ovf 1 250 1\novf.dat 16 400(99999999999999999999)/mV\n", dat_b64: "AAAA" });
+const wfdbBaseMin = callJson("wfdb_analyze", { hea: "min 1 250 1\nmin.dat 16 400(-9223372036854775808)/mV\n", dat_b64: "AAAA" });
 const xdfEvilLen = callJson("xdf_inspect", new Uint8Array([0x58, 0x44, 0x46, 0x3a, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0]));
 const xdfEvilTag2 = callJson("xdf_inspect", new Uint8Array([0x58, 0x44, 0x46, 0x3a, 1, 4, 2, 0, 1, 0, 1, 2, 5, 0]));
 const xdfEvilStrLen = callJson("xdf_inspect", (() => {
@@ -270,6 +272,7 @@ const checks = [
   ["wfdb_synth_ecg_format212_hrv", wfdbOk.data.ok === true && wfdbOk.data.format === 212 && wfdbOk.data.meanHrBpm > 62 && wfdbOk.data.meanHrBpm < 82 && wfdbOk.data.previewMv.length > 50],
   ["wfdb_multich_212_and_atr", wfdbMulti212.data.ok === true && wfdbMulti212.data.numSignals === 2 && wfdbMulti212.data.annotations?.[0]?.symbol === "N"],
   ["wfdb_huge_num_samples_no_trap", wfdbHuge.data.ok === false],
+  ["wfdb_baseline_overflow_and_i64_min_no_trap", wfdbBaseOvf.data.ok === false && /baseline overflow/i.test(wfdbBaseOvf.data.error || "") && wfdbBaseMin.data.ok === false && /at least 32 samples/i.test(wfdbBaseMin.data.error || "")],
   ["wfdb_bad_input_fails_closed", wfdbBad.data.ok === false],
   ["xdf_synth_lsl_despiked_monotonic", xdfOk.data.ok === true && xdfOk.data.streams?.length === 2 && xdfOk.data.streams[0].clockOutliersRemoved === 1 && xdfOk.data.streams[0].monotonicAfterSync === true],
   ["xdf_raw_all_numeric_and_b64", xdfRawOk.data.ok === true && xdfRawOk.data.streams.length === 5 && xdfB64Ok.data.ok === true && xdfRawOk.data.streams.every((s) => s.sampleCount === 2 && Math.abs(s.lastTimestamp - 10.01) < 1e-9)],

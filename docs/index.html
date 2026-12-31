@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'">
-  <title>blood-biosignals v0.1.0 — Zero-Import WASM Biosignals &amp; Biostatistics Studio</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>blood-biosignals v0.1.0 · Zero-Import WASM Biosignals &amp; Biostatistics Studio</title>
   <meta name="description" content="Six pure-Blood (v0.0.28) zero-capability (caps: []) packages for SDC, Biostatistics, BIDS, WFDB ECG/HRV, LSL XDF, and C3D running 100% client-side in zero-import WebAssembly.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
@@ -25,7 +25,7 @@
         <a href="#studio">Studio</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="https://github.com/mehdifanai/blood-biosignals" rel="noopener noreferrer">GitHub</a>
-        <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Switch color theme">Light mode</button>
+        <button type="button" id="theme-toggle" class="btn btn-ghost">Light mode</button>
       </nav>
     </div>
   </header>
@@ -34,7 +34,7 @@
     <section class="hero" aria-labelledby="hero-heading">
       <h1 id="hero-heading">Six Zero-Capability Biosignal &amp; Biostatistics Engines in One Zero-Import WebAssembly Module</h1>
       <p class="lead">
-        Pure-Blood (<code>v0.0.28</code>) workspace bundling <code>blood_sdc</code>, <code>blood_biostat</code>, <code>blood_bids</code>, <code>blood_wfdb</code>, <code>blood_xdf</code>, and <code>blood_c3d</code> into a standalone <code>119.8 KiB</code> Brotli (<code>313.6 KiB</code> raw) WASM module with <code>0</code> host imports.
+        Pure-Blood (<code>v0.0.28</code>) workspace bundling <code>blood_sdc</code>, <code>blood_biostat</code>, <code>blood_bids</code>, <code>blood_wfdb</code>, <code>blood_xdf</code>, and <code>blood_c3d</code> into a standalone <code>119.7 KiB</code> Brotli (<code>313.7 KiB</code> raw) WASM module with <code>0</code> host imports.
       </p>
       <div class="status-line" role="status" aria-live="polite">
         <span class="pill pill-status" id="wasm-status">loading blood_biosignals.wasm...</span>
@@ -47,7 +47,7 @@
         <h2 id="studio-heading">Interactive WASM Studio</h2>
         <div class="run-meta">
           <span class="pill" id="export-badge">sdc_suppress</span>
-          <span class="mono tabular muted" id="latency-readout">—</span>
+          <span class="mono tabular muted" id="latency-readout">idle</span>
         </div>
       </div>
 
@@ -88,6 +88,9 @@
           </div>
         </div>
       </div>
+      <p class="bench-foot panel-foot">
+        <code>blood_sdc</code> Laplace noise uses deterministic, non-CSPRNG SplitMix64 for reproducible testing and demos; pair it with a CSPRNG layer for production differential privacy.
+      </p>
     </section>
 
     <section id="benchmarks" class="panel" aria-labelledby="bench-heading">
@@ -117,29 +120,29 @@
             <tr>
               <td><code>biostat_meta_reml</code> (4 studies)</td>
               <td class="num mono tabular"><strong>10.37 µs</strong> (96,469/s)</td>
-              <td class="num mono tabular">—</td>
-              <td class="num mono tabular">—</td>
-              <td class="num mono tabular">—</td>
+              <td class="num mono tabular muted">not run</td>
+              <td class="num mono tabular muted">not run</td>
+              <td class="num mono tabular muted">not run</td>
             </tr>
             <tr>
               <td><code>sdc_suppress</code> (3x3 + leak audit + DP)</td>
               <td class="num mono tabular">11.11 µs (90,033/s)</td>
               <td class="num mono tabular"><strong>5.29 µs</strong> (189,168/s)</td>
-              <td class="num mono tabular">—</td>
+              <td class="num mono tabular muted">not run</td>
               <td class="num mono tabular">5.29 ms</td>
             </tr>
             <tr>
               <td><code>wfdb_synth_212_hrv</code> (6 s @ 250 Hz)</td>
               <td class="num mono tabular"><strong>110.76 µs</strong> (9,029/s)</td>
-              <td class="num mono tabular">—</td>
-              <td class="num mono tabular">—</td>
+              <td class="num mono tabular muted">not run</td>
+              <td class="num mono tabular muted">not run</td>
               <td class="num mono tabular">5.77 ms</td>
             </tr>
           </tbody>
         </table>
       </div>
       <p class="bench-foot">
-        Module size: <code>321,079 B</code> raw (<code>313.6 KiB</code>) · <code>148,304 B</code> gzip · <code>122,659 B</code> Brotli (<code>119.8 KiB</code>) · Python numerical parity delta: <code>0.0</code> across Fisher, CMH/RBG, Wilson, Clopper-Pearson, KM/Log-Rank, REML, and E-values.
+        Module size: <code>321,189 B</code> raw (<code>313.7 KiB</code>) · <code>148,410 B</code> gzip · <code>122,579 B</code> Brotli (<code>119.7 KiB</code>) · Python numerical parity delta: <code>0.0</code> across Fisher, CMH/RBG, Wilson, Clopper-Pearson, KM/Log-Rank, REML, and E-values.
       </p>
     </section>
   </main>
