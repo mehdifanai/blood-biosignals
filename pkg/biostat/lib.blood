@@ -1,0 +1,1144 @@
+namespace blood_biostat
+
+pub const VERSION: str = "0.1.0"
+
+/// Typed error taxonomy for clinical biostatistics calculations.
+@derive(Show, Eq)
+pub enum BiostatError {
+    InvalidParameter { detail: str },
+    InsufficientData { detail: str },
+    InvalidJson { detail: str },
+}
+
+/// 2x2 contingency table counts `[[a, b], [c, d]]`.
+@derive(Copy, Show, Eq)
+pub struct Table2x2 {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+/// Result of Fisher's exact test on a 2x2 contingency table.
+@derive(Copy, Show)
+pub struct FisherResult {
+    pub p_two_sided: f64,
+    pub p_less: f64,
+    pub p_greater: f64,
+    pub odds_ratio: f64,
+    pub haldane_corrected: bool,
+    pub total: u64,
+}
+
+/// Result of Cochran-Mantel-Haenszel stratified odds ratio & Robins-Breslow-Greenland CI.
+@derive(Copy, Show)
+pub struct CmhResult {
+    pub strata_count: u64,
+    pub odds_ratio: f64,
+    pub ci_lower: f64,
+    pub ci_upper: f64,
+    pub chi2_cc: f64,
+    pub p_value: f64,
+    pub alpha: f64,
+}
+
+/// Binomial proportion confidence interval result.
+@derive(Copy, Show)
+pub struct BinomialCiResult {
+    pub k: u64,
+    pub n: u64,
+    pub proportion: f64,
+    pub alpha: f64,
+    pub wilson_lower: f64,
+    pub wilson_upper: f64,
+    pub clopper_pearson_lower: f64,
+    pub clopper_pearson_upper: f64,
+}
+
+/// Single survival observation `(time >= 0, event = true for event, false for right-censored)`.
+@derive(Copy, Show)
+pub struct SurvObs {
+    pub time: f64,
+    pub event: bool,
+}
+
+/// Single step in a Kaplan-Meier survival curve.
+@derive(Copy, Show)
+pub struct KmPoint {
+    pub time: f64,
+    pub n_risk: u64,
+    pub n_events: u64,
+    pub n_censored: u64,
+    pub survival: f64,
+    pub greenwood_se: f64,
+    pub ci_lower: f64,
+    pub ci_upper: f64,
+}
+
+/// Full Kaplan-Meier curve summary.
+@derive(Show)
+pub struct KmResult {
+    pub points: Vec<KmPoint>,
+    pub has_median: bool,
+    pub median_survival: f64,
+    pub total_n: u64,
+    pub total_events: u64,
+}
+
+/// Two-group Mantel-Cox Log-Rank test result.
+@derive(Copy, Show)
+pub struct LogRankResult {
+    pub observed_0: f64,
+    pub expected_0: f64,
+    pub observed_1: f64,
+    pub expected_1: f64,
+    pub variance: f64,
+    pub chi2: f64,
+    pub p_value: f64,
+}
+
+/// Study effect estimate `(yi, vi)` where `vi > 0` is the sampling variance.
+@derive(Copy, Show)
+pub struct StudyEffect {
+    pub yi: f64,
+    pub vi: f64,
+}
+
+/// Fixed-effect, DerSimonian-Laird, and REML random-effects meta-analysis result.
+@derive(Show)
+pub struct MetaResult {
+    pub k: u64,
+    pub fixed_estimate: f64,
+    pub fixed_se: f64,
+    pub fixed_ci_lower: f64,
+    pub fixed_ci_upper: f64,
+    pub q_stat: f64,
+    pub q_df: f64,
+    pub q_p_value: f64,
+    pub i2_pct: f64,
+    pub dl_tau2: f64,
+    pub dl_estimate: f64,
+    pub dl_se: f64,
+    pub dl_ci_lower: f64,
+    pub dl_ci_upper: f64,
+    pub reml_tau2: f64,
+    pub reml_estimate: f64,
+    pub reml_se: f64,
+    pub reml_ci_lower: f64,
+    pub reml_ci_upper: f64,
+}
+
+/// VanderWeele & Ding (2017) E-value sensitivity metrics.
+@derive(Copy, Show)
+pub struct EValueResult {
+    pub input_estimate: f64,
+    pub normalized_rr: f64,
+    pub e_value_point: f64,
+    pub has_ci_bound: bool,
+    pub e_value_ci: f64,
+}
+
+// ============================================================================
+// 1. Fisher Exact Test (2x2)
+// ============================================================================
+
+priv fn log_hypergeom_pmf(x: u64, r1: u64, r2: u64, c1: u64, n: u64) -> f64 {
+    log_fact(r1) + log_fact(r2) + log_fact(c1) + log_fact(n - c1)
+        - log_fact(n) - log_fact(x) - log_fact(r1 - x) - log_fact(c1 - x) - log_fact(r2 - (c1 - x))
+}
+
+/// Exact Fisher test for a 2x2 contingency table using log-gamma hypergeometric probabilities.
+pub fn fisher_exact(t: Table2x2) -> FisherResult fails { BiostatError } {
+    let r1 = t.a + t.b
+    let r2 = t.c + t.d
+    let c1 = t.a + t.c
+    let c2 = t.b + t.d
+    let n = r1 + r2
+    if n == 0u64 {
+        fail .InsufficientData { detail: "2x2 table total must be > 0" }
+    }
+    let lo: u64 = if c1 > r2 { c1 - r2 } else { 0u64 }
+    let hi: u64 = if r1 < c1 { r1 } else { c1 }
+    let log_p_obs = log_hypergeom_pmf(t.a, r1, r2, c1, n)
+    let p_obs = std.f64.exp(log_p_obs)
+    let tol = p_obs * (1.0 + 1.0e-12)
+
+    let p_two = 0.0
+    let p_less = 0.0
+    let p_greater = 0.0
+    for x in lo..=hi {
+        let px = std.f64.exp(log_hypergeom_pmf(x, r1, r2, c1, n))
+        if px <= tol {
+            p_two = p_two + px
+        }
+        if x <= t.a {
+            p_less = p_less + px
+        }
+        if x >= t.a {
+            p_greater = p_greater + px
+        }
+    }
+    if p_two > 1.0 { p_two = 1.0 }
+    if p_less > 1.0 { p_less = 1.0 }
+    if p_greater > 1.0 { p_greater = 1.0 }
+
+    let has_zero = t.a == 0u64 || t.b == 0u64 || t.c == 0u64 || t.d == 0u64
+    let or_val = if has_zero {
+        ((t.a.to_f64() + 0.5) * (t.d.to_f64() + 0.5)) / ((t.b.to_f64() + 0.5) * (t.c.to_f64() + 0.5))
+    } else {
+        (t.a.to_f64() * t.d.to_f64()) / (t.b.to_f64() * t.c.to_f64())
+    }
+    let _ = c2
+    FisherResult {
+        p_two_sided: p_two,
+        p_less: p_less,
+        p_greater: p_greater,
+        odds_ratio: or_val,
+        haldane_corrected: has_zero,
+        total: n,
+    }
+}
+
+// ============================================================================
+// 2. Cochran-Mantel-Haenszel Stratified OR & Robins-Breslow-Greenland CI
+// ============================================================================
+
+/// Compute Cochran-Mantel-Haenszel pooled odds ratio, Robins-Breslow-Greenland CI,
+/// and continuity-corrected Mantel-Haenszel chi-square test across stratified 2x2 tables.
+pub fn cmh_stratified(strata: [Table2x2], alpha: f64) -> CmhResult fails { BiostatError } {
+    if strata.is_empty() {
+        fail .InsufficientData { detail: "CMH requires at least one 2x2 stratum" }
+    }
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail .InvalidParameter { detail: "alpha must lie strictly in (0, 1)" }
+    }
+    let r_sum = 0.0
+    let s_sum = 0.0
+    let pr_sum = 0.0
+    let ps_qr_sum = 0.0
+    let qs_sum = 0.0
+
+    let obs_a = 0.0
+    let exp_a = 0.0
+    let var_a = 0.0
+    let active_strata = 0u64
+
+    for i in 0u64..strata.len() {
+        let t = strata[i]
+        let n_u = t.a + t.b + t.c + t.d
+        if n_u == 0u64 {
+            continue
+        }
+        active_strata = active_strata + 1u64
+        let n = n_u.to_f64()
+        let a = t.a.to_f64()
+        let b = t.b.to_f64()
+        let c = t.c.to_f64()
+        let d = t.d.to_f64()
+
+        let ri = (a * d) / n
+        let si = (b * c) / n
+        let pi = (a + d) / n
+        let qi = (b + c) / n
+
+        r_sum = r_sum + ri
+        s_sum = s_sum + si
+        pr_sum = pr_sum + pi * ri
+        ps_qr_sum = ps_qr_sum + (pi * si + qi * ri)
+        qs_sum = qs_sum + qi * si
+
+        let r1 = a + b
+        let r2 = c + d
+        let c1 = a + c
+        let c2 = b + d
+        obs_a = obs_a + a
+        exp_a = exp_a + (r1 * c1) / n
+        if n > 1.0 {
+            var_a = var_a + (r1 * r2 * c1 * c2) / (n * n * (n - 1.0))
+        }
+    }
+
+    if active_strata == 0u64 {
+        fail .InsufficientData { detail: "all strata are empty" }
+    }
+    if r_sum <= 0.0 || s_sum <= 0.0 {
+        fail .InvalidParameter { detail: "degenerate strata: MH numerator or denominator is zero" }
+    }
+    let or_mh = r_sum / s_sum
+    let var_ln_or = pr_sum / (2.0 * r_sum * r_sum)
+        + ps_qr_sum / (2.0 * r_sum * s_sum)
+        + qs_sum / (2.0 * s_sum * s_sum)
+    let se_ln_or = std.f64.sqrt(var_ln_or)
+    let z = normal_inv(1.0 - alpha / 2.0)
+    let ln_or = std.f64.ln(or_mh)
+    let ci_lo = std.f64.exp(ln_or - z * se_ln_or)
+    let ci_hi = std.f64.exp(ln_or + z * se_ln_or)
+
+    let diff = std.f64.abs(obs_a - exp_a) - 0.5
+    if diff < 0.0 { diff = 0.0 }
+    let chi2_cc = if var_a > 0.0 { (diff * diff) / var_a } else { 0.0 }
+    let p_val = chi2_sf(chi2_cc, 1.0)
+
+    CmhResult {
+        strata_count: active_strata,
+        odds_ratio: or_mh,
+        ci_lower: ci_lo,
+        ci_upper: ci_hi,
+        chi2_cc: chi2_cc,
+        p_value: p_val,
+        alpha: alpha,
+    }
+}
+
+// ============================================================================
+// 3. Wilson Score & Clopper-Pearson Exact Binomial CIs
+// ============================================================================
+
+priv fn invert_betainc(a: f64, b: f64, target: f64) -> f64 {
+    let lo = 0.0
+    let hi = 1.0
+    for _i in 0u64..80u64 {
+        let mid = 0.5 * (lo + hi)
+        if betainc(a, b, mid) < target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Compute Wilson score and Clopper-Pearson exact binomial confidence intervals.
+pub fn binomial_ci(k: u64, n: u64, alpha: f64) -> BinomialCiResult fails { BiostatError } {
+    if n == 0u64 {
+        fail .InsufficientData { detail: "binomial denominator n must be > 0" }
+    }
+    if k > n {
+        fail .InvalidParameter { detail: "successes k cannot exceed trials n" }
+    }
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail .InvalidParameter { detail: "alpha must lie strictly in (0, 1)" }
+    }
+    let nf = n.to_f64()
+    let kf = k.to_f64()
+    let p = kf / nf
+    let z = normal_inv(1.0 - alpha / 2.0)
+    let z2 = z * z
+    let denom = 1.0 + z2 / nf
+    let center = (p + z2 / (2.0 * nf)) / denom
+    let half = (z / denom) * std.f64.sqrt((p * (1.0 - p)) / nf + z2 / (4.0 * nf * nf))
+    let w_lo = center - half
+    let w_hi = center + half
+    if w_lo < 0.0 { w_lo = 0.0 }
+    if w_hi > 1.0 { w_hi = 1.0 }
+
+    let half_a = alpha / 2.0
+    let cp_lo = if k == 0u64 {
+        0.0
+    } else if k == n {
+        std.f64.pow(half_a, 1.0 / nf)
+    } else {
+        invert_betainc(kf, nf - kf + 1.0, half_a)
+    }
+    let cp_hi = if k == n {
+        1.0
+    } else if k == 0u64 {
+        1.0 - std.f64.pow(half_a, 1.0 / nf)
+    } else {
+        invert_betainc(kf + 1.0, nf - kf, 1.0 - half_a)
+    }
+
+    BinomialCiResult {
+        k: k,
+        n: n,
+        proportion: p,
+        alpha: alpha,
+        wilson_lower: w_lo,
+        wilson_upper: w_hi,
+        clopper_pearson_lower: cp_lo,
+        clopper_pearson_upper: cp_hi,
+    }
+}
+
+// ============================================================================
+// 4. Kaplan-Meier Survival Curve (Greenwood SE) & Mantel-Cox Log-Rank Test
+// ============================================================================
+
+priv fn sort_surv_obs(mut xs: Vec<SurvObs>) {
+    // Stable insertion/shell sort suitable for clinical study curves (zero recursion).
+    let n = xs.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let cur = xs[i]
+            let j = i
+            while j >= gap {
+                let prev = xs[j - gap]
+                let move_prev = prev.time > cur.time || (prev.time == cur.time && !prev.event && cur.event)
+                if !move_prev {
+                    break
+                }
+                xs[j] = prev
+                j = j - gap
+            }
+            xs[j] = cur
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Compute Kaplan-Meier survival curve with Greenwood SE and clamped linear 95% confidence bounds.
+pub fn kaplan_meier(obs_in: [SurvObs]) -> KmResult fails { BiostatError } {
+    if obs_in.is_empty() {
+        fail .InsufficientData { detail: "survival dataset is empty" }
+    }
+    let obs: Vec<SurvObs> = []
+    for i in 0u64..obs_in.len() {
+        let o = obs_in[i]
+        if !std.f64.is_finite(o.time) || o.time < 0.0 {
+            fail .InvalidParameter { detail: "survival times must be finite and >= 0" }
+        }
+        obs.push(o)
+    }
+    sort_surv_obs(mut obs)
+
+    let n_risk = obs.len()
+    let total_n = n_risk
+    let total_events = 0u64
+    let surv = 1.0
+    let greenwood_sum = 0.0
+    let has_median = false
+    let median_time = 0.0
+    let points: Vec<KmPoint> = []
+    let z = normal_inv(0.975)
+
+    let i = 0u64
+    while i < obs.len() {
+        let t = obs[i].time
+        let d = 0u64
+        let c = 0u64
+        while i < obs.len() && obs[i].time == t {
+            if obs[i].event {
+                d = d + 1u64
+            } else {
+                c = c + 1u64
+            }
+            i = i + 1u64
+        }
+        let n_at_t = n_risk
+        if d > 0u64 {
+            let nf = n_at_t.to_f64()
+            let df = d.to_f64()
+            surv = surv * (1.0 - df / nf)
+            total_events = total_events + d
+            if n_at_t > d {
+                greenwood_sum = greenwood_sum + df / (nf * (nf - df))
+            }
+            let se = surv * std.f64.sqrt(greenwood_sum)
+            // Classic Greenwood linear CI clamped to [0, 1].
+            let lo = surv - z * se
+            let hi = surv + z * se
+            if lo < 0.0 { lo = 0.0 }
+            if hi > 1.0 { hi = 1.0 }
+            if !has_median && surv <= 0.5 {
+                has_median = true
+                median_time = t
+            }
+            points.push(KmPoint {
+                time: t,
+                n_risk: n_at_t,
+                n_events: d,
+                n_censored: c,
+                survival: surv,
+                greenwood_se: se,
+                ci_lower: lo,
+                ci_upper: hi,
+            })
+        }
+        n_risk = n_risk - (d + c)
+    }
+
+    KmResult {
+        points: points,
+        has_median: has_median,
+        median_survival: median_time,
+        total_n: total_n,
+        total_events: total_events,
+    }
+}
+
+/// Mantel-Cox Log-Rank test comparing two right-censored survival groups.
+pub fn log_rank_test(g0: [SurvObs], g1: [SurvObs]) -> LogRankResult fails { BiostatError } {
+    if g0.is_empty() || g1.is_empty() {
+        fail .InsufficientData { detail: "both survival groups must be non-empty" }
+    }
+    let s0: Vec<SurvObs> = []
+    let s1: Vec<SurvObs> = []
+    for i in 0u64..g0.len() {
+        if !std.f64.is_finite(g0[i].time) || g0[i].time < 0.0 {
+            fail .InvalidParameter { detail: "group 0 time must be finite and >= 0" }
+        }
+        s0.push(g0[i])
+    }
+    for i in 0u64..g1.len() {
+        if !std.f64.is_finite(g1[i].time) || g1[i].time < 0.0 {
+            fail .InvalidParameter { detail: "group 1 time must be finite and >= 0" }
+        }
+        s1.push(g1[i])
+    }
+    sort_surv_obs(mut s0)
+    sort_surv_obs(mut s1)
+
+    let i0 = 0u64
+    let i1 = 0u64
+    let n0 = s0.len()
+    let n1 = s1.len()
+    let obs0 = 0.0
+    let exp0 = 0.0
+    let obs1 = 0.0
+    let exp1 = 0.0
+    let var_sum = 0.0
+
+    while i0 < s0.len() || i1 < s1.len() {
+        let t = if i0 >= s0.len() {
+            s1[i1].time
+        } else if i1 >= s1.len() {
+            s0[i0].time
+        } else if s0[i0].time < s1[i1].time {
+            s0[i0].time
+        } else {
+            s1[i1].time
+        }
+
+        let d0 = 0u64
+        let c0 = 0u64
+        while i0 < s0.len() && s0[i0].time == t {
+            if s0[i0].event { d0 = d0 + 1u64 } else { c0 = c0 + 1u64 }
+            i0 = i0 + 1u64
+        }
+        let d1 = 0u64
+        let c1 = 0u64
+        while i1 < s1.len() && s1[i1].time == t {
+            if s1[i1].event { d1 = d1 + 1u64 } else { c1 = c1 + 1u64 }
+            i1 = i1 + 1u64
+        }
+
+        let d_tot = d0 + d1
+        let n_tot = n0 + n1
+        if d_tot > 0u64 && n_tot > 0u64 {
+            let nf = n_tot.to_f64()
+            let df = d_tot.to_f64()
+            let n0f = n0.to_f64()
+            let n1f = n1.to_f64()
+            obs0 = obs0 + d0.to_f64()
+            obs1 = obs1 + d1.to_f64()
+            exp0 = exp0 + (df * n0f) / nf
+            exp1 = exp1 + (df * n1f) / nf
+            if n_tot > 1u64 {
+                var_sum = var_sum + (n0f * n1f * df * (nf - df)) / (nf * nf * (nf - 1.0))
+            }
+        }
+        n0 = n0 - (d0 + c0)
+        n1 = n1 - (d1 + c1)
+    }
+
+    let diff = obs0 - exp0
+    let chi2 = if var_sum > 0.0 { (diff * diff) / var_sum } else { 0.0 }
+    let p_val = chi2_sf(chi2, 1.0)
+    LogRankResult {
+        observed_0: obs0,
+        expected_0: exp0,
+        observed_1: obs1,
+        expected_1: exp1,
+        variance: var_sum,
+        chi2: chi2,
+        p_value: p_val,
+    }
+}
+
+// ============================================================================
+// 5. DerSimonian-Laird & REML Random-Effects Meta-Analysis
+// ============================================================================
+
+priv fn reml_neg_log_lik(studies: [StudyEffect], tau2: f64) -> f64 {
+    let sum_w = 0.0
+    let sum_wy = 0.0
+    let sum_log_w_inv = 0.0
+    for i in 0u64..studies.len() {
+        let vt = studies[i].vi + tau2
+        let w = 1.0 / vt
+        sum_w = sum_w + w
+        sum_wy = sum_wy + w * studies[i].yi
+        sum_log_w_inv = sum_log_w_inv + std.f64.ln(vt)
+    }
+    let mu = sum_wy / sum_w
+    let q_t = 0.0
+    for i in 0u64..studies.len() {
+        let diff = studies[i].yi - mu
+        q_t = q_t + (diff * diff) / (studies[i].vi + tau2)
+    }
+    0.5 * (sum_log_w_inv + std.f64.ln(sum_w) + q_t)
+}
+
+priv fn estimate_reml_tau2(studies: [StudyEffect], dl_tau2: f64) -> f64 {
+    // Evaluate a log-spaced grid + golden-section refinement on the minimum interval
+    // to ensure global REML optimum (including boundary tau^2 = 0).
+    let max_v = 0.0
+    for i in 0u64..studies.len() {
+        if studies[i].vi > max_v {
+            max_v = studies[i].vi
+        }
+    }
+    let upper_cap = if dl_tau2 > 0.0 {
+        dl_tau2 * 16.0
+    } else if max_v > 0.0 {
+        max_v * 16.0
+    } else {
+        1.0
+    }
+    if !std.f64.is_finite(upper_cap) || upper_cap <= 0.0 {
+        upper_cap = 1.0
+    }
+
+    let grid_n = 80u64
+    let pts: Vec<f64> = []
+    pts.push(0.0)
+    for i in 1u64..=grid_n {
+        let frac = i.to_f64() / grid_n.to_f64()
+        pts.push(upper_cap * frac * frac * frac)
+    }
+    let best_idx = 0u64
+    let best_val = reml_neg_log_lik(studies, 0.0)
+    for i in 1u64..pts.len() {
+        let v = reml_neg_log_lik(studies, pts[i])
+        if v < best_val {
+            best_val = v
+            best_idx = i
+        }
+    }
+    let lo = if best_idx == 0u64 { 0.0 } else { pts[best_idx - 1u64] }
+    let hi = if best_idx + 1u64 < pts.len() { pts[best_idx + 1u64] } else { upper_cap }
+
+    // Golden-section minimization on [lo, hi].
+    let inv_phi = 0.6180339887498949
+    let c = hi - inv_phi * (hi - lo)
+    let d = lo + inv_phi * (hi - lo)
+    let fc = reml_neg_log_lik(studies, c)
+    let fd = reml_neg_log_lik(studies, d)
+    for _iter in 0u64..80u64 {
+        if fc < fd {
+            hi = d
+            d = c
+            fd = fc
+            c = hi - inv_phi * (hi - lo)
+            fc = reml_neg_log_lik(studies, c)
+        } else {
+            lo = c
+            c = d
+            fc = fd
+            d = lo + inv_phi * (hi - lo)
+            fd = reml_neg_log_lik(studies, d)
+        }
+        if (hi - lo) < 1.0e-12 {
+            break
+        }
+    }
+    let cand = 0.5 * (lo + hi)
+    let f0 = reml_neg_log_lik(studies, 0.0)
+    let fcand = reml_neg_log_lik(studies, cand)
+    if f0 <= fcand || cand < 1.0e-10 {
+        0.0
+    } else {
+        cand
+    }
+}
+
+/// Compute Fixed-Effect, DerSimonian-Laird, and REML random-effects meta-analysis.
+pub fn meta_analysis(studies: [StudyEffect]) -> MetaResult fails { BiostatError } {
+    let k = studies.len()
+    if k < 2u64 {
+        fail .InsufficientData { detail: "meta-analysis requires at least 2 studies" }
+    }
+    let sum_w = 0.0
+    let sum_w2 = 0.0
+    let sum_wy = 0.0
+    for i in 0u64..k {
+        let s = studies[i]
+        if !std.f64.is_finite(s.yi) || !std.f64.is_finite(s.vi) || s.vi <= 0.0 {
+            fail .InvalidParameter { detail: "study effects must be finite and variances > 0" }
+        }
+        let w = 1.0 / s.vi
+        sum_w = sum_w + w
+        sum_w2 = sum_w2 + w * w
+        sum_wy = sum_wy + w * s.yi
+    }
+    let fe_est = sum_wy / sum_w
+    let fe_se = std.f64.sqrt(1.0 / sum_w)
+    let z = normal_inv(0.975)
+
+    let q_stat = 0.0
+    for i in 0u64..k {
+        let diff = studies[i].yi - fe_est
+        q_stat = q_stat + (diff * diff) / studies[i].vi
+    }
+    let df = (k - 1u64).to_f64()
+    let q_p = chi2_sf(q_stat, df)
+    let i2 = if q_stat > df { ((q_stat - df) / q_stat) * 100.0 } else { 0.0 }
+    let c_const = sum_w - sum_w2 / sum_w
+    let dl_tau2 = if q_stat > df && c_const > 0.0 { (q_stat - df) / c_const } else { 0.0 }
+
+    let dl_sw = 0.0
+    let dl_swy = 0.0
+    for i in 0u64..k {
+        let w = 1.0 / (studies[i].vi + dl_tau2)
+        dl_sw = dl_sw + w
+        dl_swy = dl_swy + w * studies[i].yi
+    }
+    let dl_est = dl_swy / dl_sw
+    let dl_se = std.f64.sqrt(1.0 / dl_sw)
+
+    let reml_tau2 = estimate_reml_tau2(studies, dl_tau2)
+    let reml_sw = 0.0
+    let reml_swy = 0.0
+    for i in 0u64..k {
+        let w = 1.0 / (studies[i].vi + reml_tau2)
+        reml_sw = reml_sw + w
+        reml_swy = reml_swy + w * studies[i].yi
+    }
+    let reml_est = reml_swy / reml_sw
+    let reml_se = std.f64.sqrt(1.0 / reml_sw)
+
+    MetaResult {
+        k: k,
+        fixed_estimate: fe_est,
+        fixed_se: fe_se,
+        fixed_ci_lower: fe_est - z * fe_se,
+        fixed_ci_upper: fe_est + z * fe_se,
+        q_stat: q_stat,
+        q_df: df,
+        q_p_value: q_p,
+        i2_pct: i2,
+        dl_tau2: dl_tau2,
+        dl_estimate: dl_est,
+        dl_se: dl_se,
+        dl_ci_lower: dl_est - z * dl_se,
+        dl_ci_upper: dl_est + z * dl_se,
+        reml_tau2: reml_tau2,
+        reml_estimate: reml_est,
+        reml_se: reml_se,
+        reml_ci_lower: reml_est - z * reml_se,
+        reml_ci_upper: reml_est + z * reml_se,
+    }
+}
+
+// ============================================================================
+// 6. VanderWeele & Ding (2017) E-Values
+// ============================================================================
+
+priv fn e_value_rr(rr_in: f64) -> f64 {
+    let rr = if rr_in < 1.0 { 1.0 / rr_in } else { rr_in }
+    rr + std.f64.sqrt(rr * (rr - 1.0))
+}
+
+/// Compute VanderWeele E-values for a point estimate (RR, or rare-outcome OR/HR)
+/// and an optional confidence-interval limit (`ci_lower` when `estimate >= 1`, `ci_upper` when `< 1`).
+pub fn e_value(estimate: f64, has_ci: bool, ci_bound: f64) -> EValueResult fails { BiostatError } {
+    if !std.f64.is_finite(estimate) || estimate <= 0.0 {
+        fail .InvalidParameter { detail: "estimate must be finite and > 0" }
+    }
+    let norm_rr = if estimate < 1.0 { 1.0 / estimate } else { estimate }
+    let e_pt = e_value_rr(estimate)
+    let e_ci = 1.0
+    if has_ci {
+        if !std.f64.is_finite(ci_bound) || ci_bound <= 0.0 {
+            fail .InvalidParameter { detail: "ci_bound must be finite and > 0" }
+        }
+        if estimate >= 1.0 {
+            if ci_bound > 1.0 {
+                e_ci = e_value_rr(ci_bound)
+            }
+        } else if ci_bound < 1.0 {
+            e_ci = e_value_rr(ci_bound)
+        }
+    }
+    EValueResult {
+        input_estimate: estimate,
+        normalized_rr: norm_rr,
+        e_value_point: e_pt,
+        has_ci_bound: has_ci,
+        e_value_ci: e_ci,
+    }
+}
+
+// ============================================================================
+// JSON API (Zero Host Capabilities)
+// ============================================================================
+
+priv fn write_err(mut w: std.json.Writer, msg: str) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("module", "blood_biostat")
+    w.field_str("error", msg)
+    w.end_object()
+}
+
+priv fn parse_table_obj(v: view std.json.Value) -> Option<Table2x2> {
+    let a = v.get_view("a")?.as_u64()?
+    let b = v.get_view("b")?.as_u64()?
+    let c = v.get_view("c")?.as_u64()?
+    let d = v.get_view("d")?.as_u64()?
+    .Some(Table2x2 { a: a, b: b, c: c, d: d })
+}
+
+priv fn parse_surv_array(v: view std.json.Value) -> Vec<SurvObs> {
+    let out: Vec<SurvObs> = []
+    if !v.is_array() {
+        return out
+    }
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(item) {
+            let t_opt = item.get_view("time")
+            let e_opt = item.get_view("event")
+            if t_opt is .Some(tv) {
+                if e_opt is .Some(ev) {
+                    if tv.as_f64() is .Some(time_val) {
+                        let ev_bool = ev.as_bool() ?? ((ev.as_u64() ?? 0u64) > 0u64)
+                        out.push(SurvObs { time: time_val, event: ev_bool })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Dispatch clinical biostatistics operations from JSON UTF-8 input into UTF-8 JSON output.
+pub fn compute_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.with_capacity(1024u64)
+    let val = std.json.Value.parse_bytes(input) catch {
+        std.json.Bad { .. } => {
+            write_err(mut w, "invalid UTF-8 JSON input")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    let op = match val.get_view("op") {
+        .Some(ov) => ov.as_str() ?? ""
+        .None => ""
+    }
+    match op {
+        "fisher" => {
+            if parse_table_obj(val) is .Some(t) {
+                let res = fisher_exact(t) catch {
+                    e => {
+                        write_err(mut w, std.text.show(e))
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("op", "fisher")
+                w.field_f64("pTwoSided", res.p_two_sided)
+                w.field_f64("pLess", res.p_less)
+                w.field_f64("pGreater", res.p_greater)
+                w.field_f64("oddsRatio", res.odds_ratio)
+                w.field_bool("haldaneCorrected", res.haldane_corrected)
+                w.field_u64("total", res.total)
+                w.end_object()
+            } else {
+                write_err(mut w, "fisher requires integer fields a, b, c, d")
+            }
+        }
+        "cmh" => {
+            let alpha = match val.get_view("alpha") {
+                .Some(av) => {
+                    if av.as_f64() is .Some(x) { x } else {
+                        write_err(mut w, "'alpha' must be a finite number in (0, 1)")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => 0.05
+            }
+            let strata: Vec<Table2x2> = []
+            if val.get_view("strata") is .Some(sv) {
+                if !sv.is_array() {
+                    write_err(mut w, "'strata' must be an array of {a, b, c, d} objects")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+                for i in 0u64..sv.len() {
+                    if sv.at_view(i) is .Some(item) {
+                        if parse_table_obj(item) is .Some(t) {
+                            strata.push(t)
+                        } else {
+                            write_err(mut w, "each stratum must contain non-negative integer fields a, b, c, d")
+                            out.push_bytes(w.view_of())
+                            return ()
+                        }
+                    }
+                }
+            }
+            let res = cmh_stratified(strata.view_of(), alpha) catch {
+                e => {
+                    write_err(mut w, std.text.show(e))
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("op", "cmh")
+            w.field_u64("strataCount", res.strata_count)
+            w.field_f64("oddsRatio", res.odds_ratio)
+            w.field_f64("ciLower", res.ci_lower)
+            w.field_f64("ciUpper", res.ci_upper)
+            w.field_f64("chi2Cc", res.chi2_cc)
+            w.field_f64("pValue", res.p_value)
+            w.field_f64("alpha", res.alpha)
+            w.end_object()
+        }
+        "binomial" => {
+            let k_opt = val.get_view("k")
+            let n_opt = val.get_view("n")
+            let alpha = match val.get_view("alpha") {
+                .Some(av) => {
+                    if av.as_f64() is .Some(x) { x } else {
+                        write_err(mut w, "'alpha' must be a finite number in (0, 1)")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => 0.05
+            }
+            if k_opt is .Some(kv) {
+                if n_opt is .Some(nv) {
+                    if kv.as_u64() is .Some(k) {
+                        if nv.as_u64() is .Some(n) {
+                            let res = binomial_ci(k, n, alpha) catch {
+                                e => {
+                                    write_err(mut w, std.text.show(e))
+                                    out.push_bytes(w.view_of())
+                                    return ()
+                                }
+                            }
+                            w.begin_object()
+                            w.field_bool("ok", true)
+                            w.field_str("op", "binomial")
+                            w.field_u64("k", res.k)
+                            w.field_u64("n", res.n)
+                            w.field_f64("proportion", res.proportion)
+                            w.field_f64("wilsonLower", res.wilson_lower)
+                            w.field_f64("wilsonUpper", res.wilson_upper)
+                            w.field_f64("clopperPearsonLower", res.clopper_pearson_lower)
+                            w.field_f64("clopperPearsonUpper", res.clopper_pearson_upper)
+                            w.end_object()
+                        } else {
+                            write_err(mut w, "binomial requires non-negative integer fields k and n")
+                        }
+                    } else {
+                        write_err(mut w, "binomial requires non-negative integer fields k and n")
+                    }
+                } else {
+                    write_err(mut w, "binomial requires integer fields k and n")
+                }
+            } else {
+                write_err(mut w, "binomial requires integer fields k and n")
+            }
+        }
+        "survival" => {
+            let g0: Vec<SurvObs> = if val.get_view("group0") is .Some(v) { parse_surv_array(v) } else { [] }
+            let g1: Vec<SurvObs> = if val.get_view("group1") is .Some(v) { parse_surv_array(v) } else { [] }
+            let km0 = kaplan_meier(g0.view_of()) catch {
+                e => {
+                    write_err(mut w, std.text.show(e))
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("op", "survival")
+            w.key("group0")
+            w.begin_object()
+            w.field_u64("totalN", km0.total_n)
+            w.field_u64("totalEvents", km0.total_events)
+            if km0.has_median { w.field_f64("medianSurvival", km0.median_survival) } else { w.field_null("medianSurvival") }
+            w.key("curve")
+            w.begin_array()
+            for i in 0u64..km0.points.len() {
+                let pt = km0.points[i]
+                w.begin_object()
+                w.field_f64("time", pt.time)
+                w.field_u64("nRisk", pt.n_risk)
+                w.field_u64("nEvents", pt.n_events)
+                w.field_f64("survival", pt.survival)
+                w.field_f64("se", pt.greenwood_se)
+                w.field_f64("ciLower", pt.ci_lower)
+                w.field_f64("ciUpper", pt.ci_upper)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+
+            if !g1.is_empty() {
+                let km1 = kaplan_meier(g1.view_of()) catch {
+                    e => {
+                        write_err(mut w, std.text.show(e))
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                w.key("group1")
+                w.begin_object()
+                w.field_u64("totalN", km1.total_n)
+                w.field_u64("totalEvents", km1.total_events)
+                if km1.has_median { w.field_f64("medianSurvival", km1.median_survival) } else { w.field_null("medianSurvival") }
+                w.key("curve")
+                w.begin_array()
+                for i in 0u64..km1.points.len() {
+                    let pt = km1.points[i]
+                    w.begin_object()
+                    w.field_f64("time", pt.time)
+                    w.field_u64("nRisk", pt.n_risk)
+                    w.field_u64("nEvents", pt.n_events)
+                    w.field_f64("survival", pt.survival)
+                    w.field_f64("se", pt.greenwood_se)
+                    w.field_f64("ciLower", pt.ci_lower)
+                    w.field_f64("ciUpper", pt.ci_upper)
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+
+                let lr = log_rank_test(g0.view_of(), g1.view_of()) catch {
+                    e => {
+                        write_err(mut w, std.text.show(e))
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                w.key("logRank")
+                w.begin_object()
+                w.field_f64("observed0", lr.observed_0)
+                w.field_f64("expected0", lr.expected_0)
+                w.field_f64("observed1", lr.observed_1)
+                w.field_f64("expected1", lr.expected_1)
+                w.field_f64("chi2", lr.chi2)
+                w.field_f64("pValue", lr.p_value)
+                w.end_object()
+            }
+            w.end_object()
+        }
+        "meta" => {
+            let studies: Vec<StudyEffect> = []
+            if val.get_view("studies") is .Some(sv) {
+                if !sv.is_array() {
+                    write_err(mut w, "'studies' must be an array of {yi, vi} objects")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+                for i in 0u64..sv.len() {
+                    if sv.at_view(i) is .Some(item) {
+                        if item.get_view("yi") is .Some(yv) {
+                            if item.get_view("vi") is .Some(vv) {
+                                if yv.as_f64() is .Some(yi) {
+                                    if vv.as_f64() is .Some(vi) {
+                                        studies.push(StudyEffect { yi: yi, vi: vi })
+                                    } else {
+                                        write_err(mut w, "each study 'vi' must be numeric")
+                                        out.push_bytes(w.view_of())
+                                        return ()
+                                    }
+                                } else {
+                                    write_err(mut w, "each study 'yi' must be numeric")
+                                    out.push_bytes(w.view_of())
+                                    return ()
+                                }
+                            } else {
+                                write_err(mut w, "each study requires numeric fields yi and vi")
+                                out.push_bytes(w.view_of())
+                                return ()
+                            }
+                        } else {
+                            write_err(mut w, "each study requires numeric fields yi and vi")
+                            out.push_bytes(w.view_of())
+                            return ()
+                        }
+                    }
+                }
+            }
+            let res = meta_analysis(studies.view_of()) catch {
+                e => {
+                    write_err(mut w, std.text.show(e))
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("op", "meta")
+            w.field_u64("k", res.k)
+            w.field_f64("fixedEstimate", res.fixed_estimate)
+            w.field_f64("fixedSe", res.fixed_se)
+            w.field_f64("fixedCiLower", res.fixed_ci_lower)
+            w.field_f64("fixedCiUpper", res.fixed_ci_upper)
+            w.field_f64("qStat", res.q_stat)
+            w.field_f64("qDf", res.q_df)
+            w.field_f64("qPValue", res.q_p_value)
+            w.field_f64("i2Pct", res.i2_pct)
+            w.field_f64("dlTau2", res.dl_tau2)
+            w.field_f64("dlEstimate", res.dl_estimate)
+            w.field_f64("dlSe", res.dl_se)
+            w.field_f64("dlCiLower", res.dl_ci_lower)
+            w.field_f64("dlCiUpper", res.dl_ci_upper)
+            w.field_f64("remlTau2", res.reml_tau2)
+            w.field_f64("remlEstimate", res.reml_estimate)
+            w.field_f64("remlSe", res.reml_se)
+            w.field_f64("remlCiLower", res.reml_ci_lower)
+            w.field_f64("remlCiUpper", res.reml_ci_upper)
+            w.end_object()
+        }
+        "evalue" => {
+            let est_opt = val.get_view("estimate")
+            if est_opt is .Some(ev) {
+                if ev.as_f64() is .Some(est) {
+                    let has_ci = false
+                    let ci_val = 1.0
+                    if val.get_view("ci_bound") is .Some(cv) {
+                        if cv.as_f64() is .Some(x) {
+                            has_ci = true
+                            ci_val = x
+                        } else {
+                            write_err(mut w, "'ci_bound' must be numeric")
+                            out.push_bytes(w.view_of())
+                            return ()
+                        }
+                    }
+                    let res = e_value(est, has_ci, ci_val) catch {
+                        e => {
+                            write_err(mut w, std.text.show(e))
+                            out.push_bytes(w.view_of())
+                            return ()
+                        }
+                    }
+                    w.begin_object()
+                    w.field_bool("ok", true)
+                    w.field_str("op", "evalue")
+                    w.field_f64("inputEstimate", res.input_estimate)
+                    w.field_f64("normalizedRr", res.normalized_rr)
+                    w.field_f64("eValuePoint", res.e_value_point)
+                    w.field_f64("eValueCi", res.e_value_ci)
+                    w.end_object()
+                } else {
+                    write_err(mut w, "evalue requires numeric field 'estimate'")
+                }
+            } else {
+                write_err(mut w, "evalue requires numeric field 'estimate'")
+            }
+        }
+        _ => write_err(mut w, "unknown op; expected fisher|cmh|binomial|survival|meta|evalue"),
+    }
+    out.push_bytes(w.view_of())
+}

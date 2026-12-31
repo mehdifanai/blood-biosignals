@@ -1,0 +1,842 @@
+namespace blood_c3d
+
+pub const VERSION: str = "0.1.0"
+pub const C3D_KEY_BYTE: u8 = 80u8 // 0x50
+
+/// Typed error taxonomy for C3D binary decoding and kinematics.
+@derive(Show, Eq)
+pub enum C3dError {
+    InvalidHeader { detail: str },
+    TruncatedFile { expected_min: u64, actual: u64 },
+    UnsupportedProcessor { processor: u8 },
+    InvalidParameter { detail: str },
+}
+
+/// C3D binary numeric encoding format inferred from parameter header byte 3.
+@derive(Copy, Show, Eq)
+pub enum ProcessorFormat {
+    IntelIeeeLe, // 84
+    DecPdp11,    // 85
+    MipsIeeeBe,  // 86
+}
+
+/// Single 3D optical marker coordinate `(x, y, z)` + residual flag.
+@derive(Copy, Show)
+pub struct MarkerSample {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub residual: f64,
+}
+
+/// Parsed C3D file metadata, trajectories, and analog channels.
+@derive(Show)
+pub struct C3dFile {
+    pub processor: ProcessorFormat,
+    pub point_count: u64,
+    pub analog_channels: u64,
+    pub analog_samples_per_frame: u64,
+    pub first_frame: u64,
+    pub last_frame: u64,
+    pub frame_count: u64,
+    pub frame_rate_hz: f64,
+    pub scale_factor: f64,
+    pub float_mode: bool,
+    pub marker_labels: Vec<str>,
+    pub analog_labels: Vec<str>,
+    pub point_units: str,
+    pub markers: Vec<Vec<MarkerSample>>, // [marker_idx][frame_idx]
+    pub analog: Vec<Vec<f64>>,           // [chan_idx][sample_idx]
+}
+
+/// Stride, cadence, and tremor-band kinematic summary (research-only, non-diagnostic).
+@derive(Copy, Show)
+pub struct KinematicsSummary {
+    pub stride_count: u64,
+    pub mean_stride_sec: f64,
+    pub cadence_spm: f64,
+    pub tremor_peak_hz: f64,
+    pub tremor_peak_amp_mm: f64,
+    pub tremor_band_ratio: f64,
+    pub peak_grf: f64,
+}
+
+// ============================================================================
+// Binary Numeric Decoders (IEEE LE, IEEE BE, DEC VAX F-Float)
+// ============================================================================
+
+priv fn read_u16_le(raw: [u8], pos: u64) -> u16 {
+    raw[pos].to_u16() | (raw[pos + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u16_be(raw: [u8], pos: u64) -> u16 {
+    (raw[pos].to_u16() << 8u16) | raw[pos + 1u64].to_u16()
+}
+
+priv fn read_u16(raw: [u8], pos: u64, fmt: ProcessorFormat) -> u16 {
+    match fmt {
+        .MipsIeeeBe => read_u16_be(raw, pos)
+        _ => read_u16_le(raw, pos),
+    }
+}
+
+priv fn read_u32_le(raw: [u8], pos: u64) -> u32 {
+    raw[pos].to_u32()
+        | (raw[pos + 1u64].to_u32() << 8u32)
+        | (raw[pos + 2u64].to_u32() << 16u32)
+        | (raw[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u32_be(raw: [u8], pos: u64) -> u32 {
+    (raw[pos].to_u32() << 24u32)
+        | (raw[pos + 1u64].to_u32() << 16u32)
+        | (raw[pos + 2u64].to_u32() << 8u32)
+        | raw[pos + 3u64].to_u32()
+}
+
+/// Convert 4-byte DEC PDP-11/VAX single-precision F-float to IEEE-754 `f32`.
+pub fn decode_dec_f32(b0: u8, b1: u8, b2: u8, b3: u8) -> f32 {
+    // DEC F-float word order swaps 16-bit halves relative to IEEE LE:
+    // bytes [b0, b1, b2, b3] -> canonical 32-bit word [b2, b3, b0, b1] (LE).
+    if b0 == 0u8 && b1 == 0u8 && b2 == 0u8 && b3 == 0u8 {
+        return 0.0f32
+    }
+    let word: u32 = b2.to_u32()
+        | (b3.to_u32() << 8u32)
+        | (b0.to_u32() << 16u32)
+        | (b1.to_u32() << 24u32)
+    let sign = word & 0x80000000u32
+    let exp = (word >> 23u32) & 0xFFu32
+    let frac = word & 0x007FFFFFu32
+    if exp == 0u32 {
+        return 0.0f32
+    }
+    // DEC bias is 128 with mantissa in [0.5, 1.0); IEEE bias is 127 with [1.0, 2.0) => net exponent - 2.
+    let new_exp_i = exp.to_i32() - 2i32
+    if new_exp_i <= 0i32 {
+        return 0.0f32
+    }
+    if new_exp_i >= 255i32 {
+        return std.f32.from_bits(sign | 0x7F800000u32)
+    }
+    let ieee_bits = sign | (new_exp_i.to_u32() << 23u32) | frac
+    std.f32.from_bits(ieee_bits)
+}
+
+/// Encode IEEE-754 `f32` into 4-byte DEC PDP-11/VAX F-float bytes `(b0, b1, b2, b3)`.
+pub fn encode_dec_f32(val: f32) -> (u8, u8, u8, u8) {
+    if val == 0.0f32 {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let bits = std.f32.to_bits(val)
+    let sign = bits & 0x80000000u32
+    let exp = (bits >> 23u32) & 0xFFu32
+    let frac = bits & 0x007FFFFFu32
+    let dec_exp_i = exp.to_i32() + 2i32
+    if dec_exp_i <= 0i32 || dec_exp_i >= 255i32 {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let w = sign | (dec_exp_i.to_u32() << 23u32) | frac
+    let b2 = (w & 0xFFu32).to_u8()
+    let b3 = ((w >> 8u32) & 0xFFu32).to_u8()
+    let b0 = ((w >> 16u32) & 0xFFu32).to_u8()
+    let b1 = ((w >> 24u32) & 0xFFu32).to_u8()
+    (b0, b1, b2, b3)
+}
+
+priv fn read_f32(raw: [u8], pos: u64, fmt: ProcessorFormat) -> f32 {
+    match fmt {
+        .IntelIeeeLe => std.f32.from_bits(read_u32_le(raw, pos))
+        .MipsIeeeBe => std.f32.from_bits(read_u32_be(raw, pos))
+        .DecPdp11 => decode_dec_f32(raw[pos], raw[pos + 1u64], raw[pos + 2u64], raw[pos + 3u64]),
+    }
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32, fmt: ProcessorFormat) {
+    match fmt {
+        .IntelIeeeLe => out.push_u32_le(std.f32.to_bits(v))
+        .MipsIeeeBe => out.push_u32_be(std.f32.to_bits(v))
+        .DecPdp11 => {
+            let (b0, b1, b2, b3) = encode_dec_f32(v)
+            out.push_byte(b0)
+            out.push_byte(b1)
+            out.push_byte(b2)
+            out.push_byte(b3)
+        }
+    }
+}
+
+priv fn trim_ascii(raw: [u8], start: u64, len: u64) -> str {
+    let hi = start + len
+    if hi > raw.len() { hi = raw.len() }
+    let lo = start
+    while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 0u8) {
+        hi = hi - 1u64
+    }
+    let b = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        let ch = raw[i]
+        if ch >= 32u8 && ch <= 126u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+// ============================================================================
+// C3D Parser
+// ============================================================================
+
+/// Parse a C3D binary motion-capture buffer (header, parameter section, 3D markers, analog).
+pub fn parse_c3d(raw: [u8]) -> C3dFile fails { C3dError } {
+    if raw.len() < 512u64 {
+        fail .TruncatedFile { expected_min: 512u64, actual: raw.len() }
+    }
+    let param_block = raw[0u64].to_u64()
+    if param_block < 2u64 || raw[1u64] != C3D_KEY_BYTE {
+        fail .InvalidHeader { detail: "missing C3D 0x50 signature or invalid parameter block index" }
+    }
+    let param_start = (param_block - 1u64) * 512u64
+    if param_start + 4u64 > raw.len() {
+        fail .TruncatedFile { expected_min: param_start + 4u64, actual: raw.len() }
+    }
+    let proc_byte = raw[param_start + 3u64]
+    let fmt: ProcessorFormat = match proc_byte {
+        84u8 => .IntelIeeeLe
+        85u8 => .DecPdp11
+        86u8 => .MipsIeeeBe
+        other => fail .UnsupportedProcessor { processor: other },
+    }
+    let param_blocks = raw[param_start + 2u64].to_u64()
+    if param_blocks == 0u64 { param_blocks = 1u64 }
+    let param_end = param_start + param_blocks * 512u64
+    if param_end > raw.len() {
+        param_end = raw.len()
+    }
+
+    let point_count = read_u16(raw, 2u64, fmt).to_u64()
+    let analog_per_frame = read_u16(raw, 4u64, fmt).to_u64()
+    let first_frame = read_u16(raw, 6u64, fmt).to_u64()
+    let last_frame = read_u16(raw, 8u64, fmt).to_u64()
+    let scale_factor = read_f32(raw, 12u64, fmt).to_f64()
+    let data_block = read_u16(raw, 16u64, fmt).to_u64()
+    let analog_spf = read_u16(raw, 18u64, fmt).to_u64()
+    let frame_rate = read_f32(raw, 20u64, fmt).to_f64()
+
+    if !std.f64.is_finite(frame_rate) || frame_rate <= 0.0 {
+        frame_rate = 100.0
+    }
+    let frame_count = if last_frame >= first_frame && first_frame > 0u64 {
+        last_frame - first_frame + 1u64
+    } else {
+        0u64
+    }
+    if analog_spf > 0u64 && (analog_per_frame % analog_spf) != 0u64 {
+        fail .InvalidHeader { detail: "analog_per_frame must be divisible by analog_samples_per_frame" }
+    }
+    let analog_chans = if analog_spf > 0u64 { analog_per_frame / analog_spf } else { 0u64 }
+    let float_mode = scale_factor < 0.0
+    let abs_scale = std.f64.abs(scale_factor)
+    if abs_scale == 0.0 { abs_scale = 1.0 }
+
+    // Parse parameter section for group/parameter labels and units.
+    let group_ids: Vec<i8> = []
+    let group_names: Vec<str> = []
+    let marker_labels: Vec<str> = []
+    let analog_labels: Vec<str> = []
+    let point_units = "mm"
+
+    let pos = param_start + 4u64
+    while pos + 2u64 <= param_end {
+        let name_len_i = raw[pos].to_i8()
+        let gid = raw[pos + 1u64].to_i8()
+        if name_len_i == 0i8 || gid == 0i8 {
+            break
+        }
+        let name_len = std.f64.abs(name_len_i.to_f64()).to_u64()
+        pos = pos + 2u64
+        if pos + name_len > param_end {
+            break
+        }
+        let pname = trim_ascii(raw, pos, name_len)
+        pos = pos + name_len
+        if pos + 2u64 > param_end {
+            break
+        }
+        let next_off = read_u16(raw, pos, fmt).to_u64()
+        if next_off < 2u64 || pos + next_off > param_end {
+            break
+        }
+        let rec_end = pos + next_off
+        if gid < 0i8 {
+            // Group definition
+            group_ids.push(gid)
+            group_names.push(pname)
+        } else {
+            // Parameter definition: locate owning group name
+            let gname = ""
+            let target_gid = (-gid.to_i32()).to_i8()
+            for gi in 0u64..group_ids.len() {
+                if group_ids[gi] == target_gid {
+                    gname = group_names[gi].clone()
+                    break
+                }
+            }
+            let p = pos + 2u64
+            if p + 2u64 <= rec_end {
+                let dtype = raw[p].to_i8()
+                let ndim = raw[p + 1u64].to_u64()
+                p = p + 2u64
+                if p + ndim <= rec_end {
+                    let dims: Vec<u64> = []
+                    for di in 0u64..ndim {
+                        dims.push(raw[p + di].to_u64())
+                    }
+                    p = p + ndim
+                    if dtype == -1i8 {
+                        if gname == "POINT" && pname == "UNITS" && dims.len() == 1u64 {
+                            let s = trim_ascii(raw, p, dims[0u64])
+                            if !s.is_empty() { point_units = s }
+                        } else if gname == "POINT" && pname == "LABELS" && dims.len() == 2u64 {
+                            let slen = dims[0u64]
+                            let scnt = dims[1u64]
+                            for k in 0u64..scnt {
+                                if p + slen <= rec_end {
+                                    marker_labels.push(trim_ascii(raw, p, slen))
+                                    p = p + slen
+                                }
+                            }
+                        } else if gname == "ANALOG" && pname == "LABELS" && dims.len() == 2u64 {
+                            let slen = dims[0u64]
+                            let scnt = dims[1u64]
+                            for k in 0u64..scnt {
+                                if p + slen <= rec_end {
+                                    analog_labels.push(trim_ascii(raw, p, slen))
+                                    p = p + slen
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = rec_end
+    }
+
+    // Pad missing labels deterministically
+    while marker_labels.len() < point_count {
+        marker_labels.push("M${marker_labels.len() + 1u64}")
+    }
+    while analog_labels.len() < analog_chans {
+        analog_labels.push("A${analog_labels.len() + 1u64}")
+    }
+
+    let markers: Vec<Vec<MarkerSample>> = []
+    for _m in 0u64..point_count {
+        markers.push([])
+    }
+    let analog: Vec<Vec<f64>> = []
+    for _a in 0u64..analog_chans {
+        analog.push([])
+    }
+
+    // Decode 3D & analog frames
+    if data_block >= 2u64 && frame_count > 0u64 {
+        let dpos = (data_block - 1u64) * 512u64
+        let point_bytes = if float_mode { point_count * 16u64 } else { point_count * 8u64 }
+        let analog_bytes = if float_mode { analog_per_frame * 4u64 } else { analog_per_frame * 2u64 }
+        let frame_stride = point_bytes + analog_bytes
+        if dpos + frame_count * frame_stride > raw.len() {
+            fail .TruncatedFile { expected_min: dpos + frame_count * frame_stride, actual: raw.len() }
+        }
+        for _fi in 0u64..frame_count {
+            for m in 0u64..point_count {
+                if float_mode {
+                    let x = read_f32(raw, dpos, fmt).to_f64()
+                    let y = read_f32(raw, dpos + 4u64, fmt).to_f64()
+                    let z = read_f32(raw, dpos + 8u64, fmt).to_f64()
+                    let res = read_f32(raw, dpos + 12u64, fmt).to_f64()
+                    markers[m].push(MarkerSample { x: x, y: y, z: z, residual: res })
+                    dpos = dpos + 16u64
+                } else {
+                    let xi = read_u16(raw, dpos, fmt).to_i16().to_f64() * abs_scale
+                    let yi = read_u16(raw, dpos + 2u64, fmt).to_i16().to_f64() * abs_scale
+                    let zi = read_u16(raw, dpos + 4u64, fmt).to_i16().to_f64() * abs_scale
+                    let ri = read_u16(raw, dpos + 6u64, fmt).to_i16().to_f64()
+                    markers[m].push(MarkerSample { x: xi, y: yi, z: zi, residual: ri })
+                    dpos = dpos + 8u64
+                }
+            }
+            for _s in 0u64..analog_spf {
+                for ch in 0u64..analog_chans {
+                    let v = if float_mode {
+                        let fv = read_f32(raw, dpos, fmt).to_f64()
+                        dpos = dpos + 4u64
+                        fv
+                    } else {
+                        let iv = read_u16(raw, dpos, fmt).to_i16().to_f64()
+                        dpos = dpos + 2u64
+                        iv
+                    }
+                    analog[ch].push(v)
+                }
+            }
+        }
+    }
+
+    C3dFile {
+        processor: fmt,
+        point_count: point_count,
+        analog_channels: analog_chans,
+        analog_samples_per_frame: analog_spf,
+        first_frame: first_frame,
+        last_frame: last_frame,
+        frame_count: frame_count,
+        frame_rate_hz: frame_rate,
+        scale_factor: scale_factor,
+        float_mode: float_mode,
+        marker_labels: marker_labels,
+        analog_labels: analog_labels,
+        point_units: point_units,
+        markers: markers,
+        analog: analog,
+    }
+}
+
+// ============================================================================
+// Kinematics Summary (Stride / Cadence / Tremor Peak)
+// ============================================================================
+
+/// Compute stride/cadence metrics from marker 0 vertical (`z`) trajectory,
+/// tremor peak frequency (`3..=12 Hz`) from the last marker (`z`), and peak GRF from analog ch0.
+pub fn compute_kinematics(c3d: C3dFile) -> KinematicsSummary {
+    let fs = c3d.frame_rate_hz
+    let stride_count = 0u64
+    let mean_stride_sec = 0.0
+    let cadence_spm = 0.0
+
+    if c3d.point_count > 0u64 && c3d.markers[0u64].len() >= 10u64 {
+        let heel = c3d.markers[0u64]
+        let n = heel.len()
+        // Detect local vertical minima (heel strikes) with minimum refractory period 0.5 s.
+        let min_z = heel[0u64].z
+        let max_z = heel[0u64].z
+        for i in 1u64..n {
+            if heel[i].z < min_z { min_z = heel[i].z }
+            if heel[i].z > max_z { max_z = heel[i].z }
+        }
+        let thresh = min_z + 0.35 * (max_z - min_z)
+        let refrac = std.f64.round(fs * 0.5).to_u64()
+        let strikes: Vec<u64> = []
+        let last_s = 0u64
+        let have_s = false
+        for i in 1u64..(n - 1u64) {
+            let z = heel[i].z
+            if z <= thresh && z <= heel[i - 1u64].z && z <= heel[i + 1u64].z {
+                if !have_s || i >= last_s + refrac {
+                    strikes.push(i)
+                    last_s = i
+                    have_s = true
+                }
+            }
+        }
+        if strikes.len() >= 2u64 {
+            stride_count = strikes.len() - 1u64
+            let sum_s = (strikes[strikes.len() - 1u64] - strikes[0u64]).to_f64() / fs
+            mean_stride_sec = sum_s / stride_count.to_f64()
+            if mean_stride_sec > 0.0 {
+                // 2 steps per stride cycle
+                cadence_spm = 120.0 / mean_stride_sec
+            }
+        }
+    }
+
+    let tremor_peak_hz = 0.0
+    let tremor_peak_amp_mm = 0.0
+    let tremor_band_ratio = 0.0
+    if c3d.point_count > 0u64 {
+        let tm_idx = c3d.point_count - 1u64
+        let sig_pts = c3d.markers[tm_idx]
+        let n = sig_pts.len()
+        if n >= 16u64 {
+            let mean = 0.0
+            for i in 0u64..n { mean = mean + sig_pts[i].z }
+            mean = mean / n.to_f64()
+            let vals: Vec<f64> = Vec.with_capacity(n)
+            for i in 0u64..n { vals.push(sig_pts[i].z - mean) }
+
+            let total_pow = 0.0
+            let band_pow = 0.0
+            let best_pow = -1.0
+            let best_f = 0.0
+            let nf = n.to_f64()
+            let max_k = n / 2u64
+            for k in 1u64..=max_k {
+                let f = k.to_f64() * fs / nf
+                let re = 0.0
+                let im = 0.0
+                for t in 0u64..n {
+                    let ang = std.f64.TAU * k.to_f64() * t.to_f64() / nf
+                    let (sn, cs) = std.f64.sin_cos(ang)
+                    re = re + vals[t] * cs
+                    im = im - vals[t] * sn
+                }
+                let mag = std.f64.sqrt(re * re + im * im) * (2.0 / nf)
+                let pwr = mag * mag
+                total_pow = total_pow + pwr
+                if f >= 3.0 && f <= 12.0 {
+                    band_pow = band_pow + pwr
+                    if pwr > best_pow {
+                        best_pow = pwr
+                        best_f = f
+                        tremor_peak_amp_mm = mag
+                    }
+                }
+            }
+            tremor_peak_hz = best_f
+            if total_pow > 0.0 {
+                tremor_band_ratio = band_pow / total_pow
+            }
+        }
+    }
+
+    let peak_grf = 0.0
+    if !c3d.analog.is_empty() {
+        let ch0 = c3d.analog[0u64]
+        for i in 0u64..ch0.len() {
+            let av = std.f64.abs(ch0[i])
+            if av > peak_grf { peak_grf = av }
+        }
+    }
+
+    KinematicsSummary {
+        stride_count: stride_count,
+        mean_stride_sec: mean_stride_sec,
+        cadence_spm: cadence_spm,
+        tremor_peak_hz: tremor_peak_hz,
+        tremor_peak_amp_mm: tremor_peak_amp_mm,
+        tremor_band_ratio: tremor_band_ratio,
+        peak_grf: peak_grf,
+    }
+}
+
+// ============================================================================
+// Synthetic C3D Encoder (IEEE LE or DEC PDP-11 Float)
+// ============================================================================
+
+priv fn push_label_param(mut pbuf: std.bytes.Bytes, group_id: i8, name: str, labels: [str], width: u64) {
+    pbuf.push_byte(name.len().to_u8())
+    pbuf.push_byte(group_id.to_u8())
+    pbuf.push_str(name)
+    let data_bytes = 2u64 + 2u64 + width * labels.len()
+    let next_off = 2u64 + data_bytes
+    pbuf.push_u16_le(next_off.to_u16())
+    pbuf.push_byte(255u8) // dtype = -1 (char)
+    pbuf.push_byte(2u8)   // ndim = 2
+    pbuf.push_byte(width.to_u8())
+    pbuf.push_byte(labels.len().to_u8())
+    for i in 0u64..labels.len() {
+        let s = labels[i]
+        for k in 0u64..width {
+            if k < s.len() { pbuf.push_byte(s.byte(k)) } else { pbuf.push_byte(32u8) }
+        }
+    }
+}
+
+/// Generate a valid synthetic C3D binary with 3 optical markers (`RHEE`, `LHEE`, `RHAND`)
+/// and 2 vertical force-plate analog channels (`FP1_FZ`, `FP2_FZ`).
+pub fn generate_synthetic_c3d(
+    frame_rate: f64,
+    duration_sec: f64,
+    cadence_spm: f64,
+    tremor_hz: f64,
+    use_dec_float: bool,
+) -> Vec<u8> {
+    let fmt: ProcessorFormat = if use_dec_float { .DecPdp11 } else { .IntelIeeeLe }
+    let proc_code: u8 = if use_dec_float { 85u8 } else { 84u8 }
+    let frames = std.f64.round(frame_rate * duration_sec).to_u64()
+    if frames < 20u64 { frames = 20u64 }
+    let point_count = 3u64
+    let analog_chans = 2u64
+    let analog_spf = 2u64
+    let analog_per_frame = analog_chans * analog_spf
+
+    // Block 1 (bytes 0..512): Header
+    let hdr = std.bytes.Bytes.with_capacity(512u64)
+    hdr.push_byte(2u8)          // param_block = 2
+    hdr.push_byte(C3D_KEY_BYTE) // 0x50
+    hdr.push_u16_le(point_count.to_u16())
+    hdr.push_u16_le(analog_per_frame.to_u16())
+    hdr.push_u16_le(1u16)
+    hdr.push_u16_le(frames.to_u16())
+    hdr.push_u16_le(0u16) // max_interp_gap
+    push_f32(mut hdr, -0.05f32, fmt) // negative => float mode
+    hdr.push_u16_le(3u16) // data_block = 3
+    hdr.push_u16_le(analog_spf.to_u16())
+    push_f32(mut hdr, frame_rate.to_f32(), fmt)
+    while hdr.len() < 512u64 { hdr.push_byte(0u8) }
+
+    // Block 2 (bytes 512..1024): Parameter Section (intel LE offests)
+    let pbuf = std.bytes.Bytes.with_capacity(512u64)
+    pbuf.push_byte(1u8)
+    pbuf.push_byte(80u8)
+    pbuf.push_byte(1u8)       // 1 parameter block
+    pbuf.push_byte(proc_code) // 84 = IEEE LE, 85 = DEC PDP-11
+    // Note: if use_dec_float, C3D keeps little-endian u16 parameter offsets matching both Intel & DEC!
+
+    // Group -1: POINT
+    let gn1 = "POINT"
+    pbuf.push_byte((-(gn1.len().to_i8())).to_u8())
+    pbuf.push_byte(255u8) // -1
+    pbuf.push_str(gn1)
+    pbuf.push_u16_le(3u16)
+    pbuf.push_byte(0u8) // desc len
+
+    // Param POINT:LABELS
+    let mlabels: Vec<str> = ["RHEE", "LHEE", "RHAND"]
+    push_label_param(mut pbuf, 1i8, "LABELS", mlabels.view_of(), 8u64)
+
+    // Group -2: ANALOG
+    let gn2 = "ANALOG"
+    pbuf.push_byte((-(gn2.len().to_i8())).to_u8())
+    pbuf.push_byte(254u8) // -2
+    pbuf.push_str(gn2)
+    pbuf.push_u16_le(3u16)
+    pbuf.push_byte(0u8)
+
+    // Param ANALOG:LABELS
+    let alabels: Vec<str> = ["FP1_FZ", "FP2_FZ"]
+    push_label_param(mut pbuf, 2i8, "LABELS", alabels.view_of(), 8u64)
+
+    // End sentinel
+    pbuf.push_byte(0u8)
+    pbuf.push_byte(0u8)
+    while pbuf.len() < 512u64 { pbuf.push_byte(0u8) }
+
+    // Block 3+: 3D + analog data
+    let dbuf = std.bytes.Bytes.with_capacity(frames * 80u64)
+    let stride_hz = (cadence_spm / 60.0) * 0.5 // 2 steps per stride
+    for fi in 0u64..frames {
+        let t = fi.to_f64() / frame_rate
+        let phase = std.f64.TAU * stride_hz * t
+        // RHEE: sinusoidal vertical swing (heel strikes at minima)
+        let rhee_z = 90.0 + 60.0 * std.f64.sin(phase)
+        let rhee_y = 1100.0 * t
+        push_f32(mut dbuf, 120.0f32, fmt)
+        push_f32(mut dbuf, rhee_y.to_f32(), fmt)
+        push_f32(mut dbuf, rhee_z.to_f32(), fmt)
+        push_f32(mut dbuf, 0.5f32, fmt)
+
+        // LHEE: opposite phase
+        let lhee_z = 90.0 - 60.0 * std.f64.sin(phase)
+        push_f32(mut dbuf, -120.0f32, fmt)
+        push_f32(mut dbuf, rhee_y.to_f32(), fmt)
+        push_f32(mut dbuf, lhee_z.to_f32(), fmt)
+        push_f32(mut dbuf, 0.5f32, fmt)
+
+        // RHAND: synthetic tremor sinusoid (mm) on Z axis
+        let hand_z = 850.0 + 18.0 * std.f64.sin(std.f64.TAU * tremor_hz * t)
+        push_f32(mut dbuf, 260.0f32, fmt)
+        push_f32(mut dbuf, rhee_y.to_f32(), fmt)
+        push_f32(mut dbuf, hand_z.to_f32(), fmt)
+        push_f32(mut dbuf, 0.4f32, fmt)
+
+        // Analog force plate channels (N)
+        for s in 0u64..analog_spf {
+            let ta = (fi.to_f64() + s.to_f64() / analog_spf.to_f64()) / frame_rate
+            let pa = std.f64.sin(std.f64.TAU * stride_hz * ta)
+            let grf1 = if pa < 0.0 { -720.0 * pa } else { 0.0 }
+            let grf2 = if pa > 0.0 { 720.0 * pa } else { 0.0 }
+            push_f32(mut dbuf, grf1.to_f32(), fmt)
+            push_f32(mut dbuf, grf2.to_f32(), fmt)
+        }
+    }
+
+    let total = std.bytes.Bytes.with_capacity(hdr.len() + pbuf.len() + dbuf.len())
+    total.push_bytes(hdr.view_of())
+    total.push_bytes(pbuf.view_of())
+    total.push_bytes(dbuf.view_of())
+    std.bytes.Bytes.into_vec(move total)
+}
+
+// ============================================================================
+// JSON API (Zero Host Capabilities)
+// ============================================================================
+
+priv fn write_err(mut w: std.json.Writer, msg: str) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("module", "blood_c3d")
+    w.field_str("error", msg)
+    w.end_object()
+}
+
+/// Analyze raw C3D bytes (detected via byte 1 == `0x50`) or JSON
+/// `{ "c3d_b64": "..." }` / `{ "preset": "synth_gait", "tremor_hz": 5.0, "cadence_spm": 112.0, "dec_float": false }`.
+pub fn analyze_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.with_capacity(1536u64)
+    let raw_bytes: Vec<u8> = if input.len() >= 512u64 && input[1u64] == C3D_KEY_BYTE && input[0u64] >= 2u8 {
+        input.to_vec()
+    } else {
+        let val = std.json.Value.parse_bytes(input) catch {
+            std.json.Bad { .. } => {
+                write_err(mut w, "expected raw C3D binary bytes or JSON object")
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+        let preset = match val.get_view("preset") {
+            .Some(pv) => pv.as_str() ?? ""
+            .None => ""
+        }
+        if preset == "synth_gait" {
+            let fs = match val.get_view("frame_rate") {
+                .Some(v) => {
+                    if v.as_f64() is .Some(x) { x } else {
+                        write_err(mut w, "'frame_rate' must be numeric")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => 60.0
+            }
+            let dur = match val.get_view("duration_sec") {
+                .Some(v) => {
+                    if v.as_f64() is .Some(x) { x } else {
+                        write_err(mut w, "'duration_sec' must be numeric")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => 4.0
+            }
+            let cad = match val.get_view("cadence_spm") {
+                .Some(v) => {
+                    if v.as_f64() is .Some(x) { x } else {
+                        write_err(mut w, "'cadence_spm' must be numeric")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => 112.0
+            }
+            let trm = match val.get_view("tremor_hz") {
+                .Some(v) => {
+                    if v.as_f64() is .Some(x) { x } else {
+                        write_err(mut w, "'tremor_hz' must be numeric")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => 5.0
+            }
+            let dec = match val.get_view("dec_float") {
+                .Some(v) => {
+                    if v.as_bool() is .Some(b) { b } else {
+                        write_err(mut w, "'dec_float' must be boolean")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+                .None => false
+            }
+            if !std.f64.is_finite(fs) || fs < 10.0 || fs > 500.0
+                || !std.f64.is_finite(dur) || dur < 0.5 || dur > 60.0
+                || !std.f64.is_finite(cad) || cad < 20.0 || cad > 260.0
+                || !std.f64.is_finite(trm) || trm < 0.0 || trm > 25.0
+                || (fs * dur) > 30000.0 {
+                write_err(mut w, "synth_gait parameters out of range (fs 10..500, dur 0.5..60, cadence 20..260, tremor 0..25, frames <= 30000)")
+                out.push_bytes(w.view_of())
+                return ()
+            }
+            generate_synthetic_c3d(fs, dur, cad, trm, dec)
+        } else if val.get_view("c3d_b64") is .Some(bv) {
+            let b64 = bv.as_str() ?? ""
+            std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+                std.Malformed { .. } => {
+                    write_err(mut w, "invalid base64 in 'c3d_b64'")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+        } else {
+            write_err(mut w, "expected raw C3D bytes, 'c3d_b64', or preset='synth_gait'")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+
+    let c3d = parse_c3d(raw_bytes.view_of()) catch {
+        e => {
+            write_err(mut w, std.text.show(e))
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    let kin = compute_kinematics(c3d)
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("module", "blood_c3d")
+    let proc_s = match c3d.processor {
+        .IntelIeeeLe => "intel_ieee_le"
+        .DecPdp11 => "dec_pdp11"
+        .MipsIeeeBe => "mips_ieee_be"
+    }
+    w.field_str("processor", proc_s)
+    w.field_u64("pointCount", c3d.point_count)
+    w.field_u64("analogChannels", c3d.analog_channels)
+    w.field_u64("frameCount", c3d.frame_count)
+    w.field_f64("frameRateHz", c3d.frame_rate_hz)
+    w.field_bool("floatMode", c3d.float_mode)
+    w.field_str("pointUnits", c3d.point_units)
+
+    w.key("markerLabels")
+    w.begin_array()
+    for i in 0u64..c3d.marker_labels.len() { w.str(c3d.marker_labels[i]) }
+    w.end_array()
+
+    w.key("analogLabels")
+    w.begin_array()
+    for i in 0u64..c3d.analog_labels.len() { w.str(c3d.analog_labels[i]) }
+    w.end_array()
+
+    w.key("kinematics")
+    w.begin_object()
+    w.field_u64("strideCount", kin.stride_count)
+    w.field_f64("meanStrideSec", kin.mean_stride_sec)
+    w.field_f64("cadenceSpm", kin.cadence_spm)
+    w.field_f64("tremorPeakHz", kin.tremor_peak_hz)
+    w.field_f64("tremorPeakAmpMm", kin.tremor_peak_amp_mm)
+    w.field_f64("tremorBandRatio", kin.tremor_band_ratio)
+    w.field_f64("peakGrfN", kin.peak_grf)
+    w.end_object()
+
+    // Compact preview of marker 0 (heel Z) and last marker (hand Z) for SVG plots
+    let step = if c3d.frame_count > 120u64 { c3d.frame_count / 120u64 } else { 1u64 }
+    w.key("heelPreviewZ")
+    w.begin_array()
+    if c3d.point_count > 0u64 {
+        let i = 0u64
+        while i < c3d.markers[0u64].len() {
+            w.f64(c3d.markers[0u64][i].z)
+            i = i + step
+        }
+    }
+    w.end_array()
+
+    w.key("handPreviewZ")
+    w.begin_array()
+    if c3d.point_count > 0u64 {
+        let ti = c3d.point_count - 1u64
+        let i = 0u64
+        while i < c3d.markers[ti].len() {
+            w.f64(c3d.markers[ti][i].z)
+            i = i + step
+        }
+    }
+    w.end_array()
+
+    w.end_object()
+    out.push_bytes(w.view_of())
+}

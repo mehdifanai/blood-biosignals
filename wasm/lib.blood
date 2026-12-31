@@ -1,0 +1,60 @@
+namespace blood_biosignals_wasm
+
+priv fn finish_buf(out_buf: std.bytes.Bytes, mut out: [u8]) -> i32 {
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+/// Zero-import WASM C-ABI: Statistical Disclosure Control & DP budget guard (`blood_sdc`).
+@export("sdc_suppress")
+pub fn sdc_suppress(input: [u8], mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    blood_sdc.suppress_json_bytes_into(input, mut buf)
+    finish_buf(buf, mut out)
+}
+
+/// Zero-import WASM C-ABI: Clinical biostatistics & epidemiology engine (`blood_biostat`).
+@export("biostat_compute")
+pub fn biostat_compute(input: [u8], mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    blood_biostat.compute_json_bytes_into(input, mut buf)
+    finish_buf(buf, mut out)
+}
+
+/// Zero-import WASM C-ABI: BIDS validator over `FsTreeCap` (`blood_bids`).
+@export("bids_validate")
+pub fn bids_validate(input: [u8], mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    blood_bids.validate_json_bytes_into(input, mut buf)
+    finish_buf(buf, mut out)
+}
+
+/// Zero-import WASM C-ABI: PhysioNet WFDB binary codec & ECG HRV analyzer (`blood_wfdb`).
+@export("wfdb_analyze")
+pub fn wfdb_analyze(input: [u8], mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    blood_wfdb.analyze_json_bytes_into(input, mut buf)
+    finish_buf(buf, mut out)
+}
+
+/// Zero-import WASM C-ABI: LSL XDF binary chunk parser & clock despiker (`blood_xdf`).
+@export("xdf_inspect")
+pub fn xdf_inspect(input: [u8], mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    blood_xdf.inspect_json_bytes_into(input, mut buf)
+    finish_buf(buf, mut out)
+}
+
+/// Zero-import WASM C-ABI: C3D 3D optical motion-capture & kinematics engine (`blood_c3d`).
+@export("c3d_analyze")
+pub fn c3d_analyze(input: [u8], mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    blood_c3d.analyze_json_bytes_into(input, mut buf)
+    finish_buf(buf, mut out)
+}

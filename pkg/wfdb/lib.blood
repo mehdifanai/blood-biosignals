@@ -1,0 +1,837 @@
+namespace blood_wfdb
+
+pub const VERSION: str = "0.1.0"
+
+/// Typed error taxonomy for WFDB header, signal, and annotation decoding.
+@derive(Show, Eq)
+pub enum WfdbError {
+    InvalidHeader { detail: str },
+    UnsupportedFormat { format: u64 },
+    TruncatedData { expected_min: u64, actual: u64 },
+    ChannelOutOfRange { channel: u64, num_signals: u64 },
+    InvalidParameter { detail: str },
+}
+
+/// Parsed per-signal metadata row from a WFDB `.hea` file.
+@derive(Show)
+pub struct WfdbSignalSpec {
+    pub file_name: str,
+    pub format: u64,
+    pub gain: f64,
+    pub baseline: i64,
+    pub units: str,
+    pub description: str,
+}
+
+/// Parsed WFDB `.hea` record header.
+@derive(Show)
+pub struct WfdbHeader {
+    pub record_name: str,
+    pub num_signals: u64,
+    pub fs_hz: f64,
+    pub num_samples: u64,
+    pub signals: Vec<WfdbSignalSpec>,
+}
+
+/// Decoded MIT `.atr` annotation record.
+@derive(Show, Eq)
+pub struct WfdbAnnotation {
+    pub sample: u64,
+    pub code: u8,
+    pub symbol: str,
+    pub aux: str,
+}
+
+/// Time-domain Heart Rate Variability metrics computed from RR intervals (ms).
+@derive(Copy, Show)
+pub struct HrvMetrics {
+    pub beat_count: u64,
+    pub rr_count: u64,
+    pub mean_rr_ms: f64,
+    pub mean_hr_bpm: f64,
+    pub sdnn_ms: f64,
+    pub rmssd_ms: f64,
+    pub pnn50_pct: f64,
+}
+
+/// Complete QRS + HRV analysis result.
+@derive(Show)
+pub struct EcgAnalysis {
+    pub r_peaks: Vec<u64>,
+    pub rr_ms: Vec<f64>,
+    pub hrv: HrvMetrics,
+}
+
+// ============================================================================
+// 1. `.hea` Header Parser
+// ============================================================================
+
+priv fn parse_gain_baseline_units(tok: str) -> (f64, i64, str) {
+    // Pattern: gain[(baseline)][/units]
+    let units = "mV"
+    let base_part = tok.clone()
+    if (try tok.find("/")) is .Ok(idx) {
+        units = tok[idx + 1u64..tok.len()].clone()
+        base_part = tok[0u64..idx].clone()
+    }
+    let baseline: i64 = 0i64
+    let gain_part = base_part.clone()
+    if (try base_part.find("(")) is .Ok(lp) {
+        let rp = base_part.find(")") catch { NotFound { .. } => base_part.len() }
+        if rp > lp + 1u64 {
+            baseline = std.num.parse_i64(base_part[lp + 1u64..rp]) catch {
+                std.Malformed { .. } => 0i64
+                std.Overflow { .. } => 0i64
+            }
+        }
+        gain_part = base_part[0u64..lp].clone()
+    }
+    let gain = std.num.parse_f64(gain_part) catch { std.Malformed { .. } => 200.0 }
+    if !std.f64.is_finite(gain) || gain <= 0.0 {
+        gain = 200.0
+    }
+    (gain, baseline, units)
+}
+
+/// Parse a PhysioNet WFDB `.hea` ASCII header text.
+pub fn parse_header(text: str) -> WfdbHeader fails { WfdbError } {
+    let lines = text.lines()
+    let data_lines: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") {
+            continue
+        }
+        data_lines.push(ln)
+    }
+    if data_lines.is_empty() {
+        fail .InvalidHeader { detail: "empty WFDB header" }
+    }
+    let rec_parts = split_ws(data_lines[0u64])
+    if rec_parts.len() < 2u64 {
+        fail .InvalidHeader { detail: "record line requires at least record_name and num_signals" }
+    }
+    let rec_name = rec_parts[0u64].clone()
+    let num_signals = std.num.parse_u64(rec_parts[1u64]) catch {
+        _ => fail .InvalidHeader { detail: "invalid num_signals in header" }
+    }
+    if num_signals == 0u64 || num_signals > 64u64 {
+        fail .InvalidHeader { detail: "num_signals must be in 1..=64" }
+    }
+    let fs_hz = 250.0
+    if rec_parts.len() >= 3u64 {
+        let ftok = rec_parts[2u64]
+        let slash = ftok.find("/") catch { NotFound { .. } => ftok.len() }
+        let fsub = ftok[0u64..slash]
+        let parsed_fs = std.num.parse_f64(fsub) catch {
+            _ => fail .InvalidHeader { detail: "invalid sampling frequency in header" }
+        }
+        if !std.f64.is_finite(parsed_fs) || parsed_fs <= 0.0 {
+            fail .InvalidHeader { detail: "sampling frequency must be finite and > 0" }
+        }
+        fs_hz = parsed_fs
+    }
+    let num_samples: u64 = 0u64
+    if rec_parts.len() >= 4u64 {
+        num_samples = std.num.parse_u64(rec_parts[3u64]) catch {
+            _ => fail .InvalidHeader { detail: "invalid num_samples in header" }
+        }
+    }
+
+    let signals: Vec<WfdbSignalSpec> = []
+    for s in 0u64..num_signals {
+        let li = 1u64 + s
+        if li >= data_lines.len() {
+            fail .InvalidHeader { detail: "fewer signal specification lines than num_signals" }
+        }
+        let toks = split_ws(data_lines[li])
+        if toks.len() < 2u64 {
+            fail .InvalidHeader { detail: "signal line requires file_name and format" }
+        }
+        let fmt_tok = toks[1u64]
+        // Strip optional xSPP, :skew, +offset
+        let end_idx = fmt_tok.len()
+        for ci in 0u64..fmt_tok.len() {
+            let b = fmt_tok.byte(ci)
+            if b < 48u8 || b > 57u8 {
+                end_idx = ci
+                break
+            }
+        }
+        let fmt_num = std.num.parse_u64(fmt_tok[0u64..end_idx]) catch {
+            _ => fail .InvalidHeader { detail: "invalid format code in signal line" }
+        }
+        let (gain, baseline, units): (f64, i64, str) = if toks.len() >= 3u64 {
+            parse_gain_baseline_units(toks[2u64])
+        } else {
+            (200.0f64, 0i64, "mV")
+        }
+        let desc = if toks.len() >= 9u64 { toks[8u64].clone() } else { "CH${s}" }
+        signals.push(WfdbSignalSpec {
+            file_name: toks[0u64].clone(),
+            format: fmt_num,
+            gain: gain,
+            baseline: baseline,
+            units: units,
+            description: desc,
+        })
+    }
+
+    WfdbHeader {
+        record_name: rec_name,
+        num_signals: num_signals,
+        fs_hz: fs_hz,
+        num_samples: num_samples,
+        signals: signals,
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 {
+            i = i + 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+// ============================================================================
+// 2. `.dat` Binary Codecs (Format 16 LE, Format 212 Packed 12-bit, Format 61 BE)
+// ============================================================================
+
+priv fn sign_ext_12(raw: u16) -> i16 {
+    let v = raw & 0x0FFFu16
+    if v >= 2048u16 {
+        (v.to_i32() - 4096i32).to_i16()
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn clamp_12(x: i16) -> i16 {
+    if x < -2048i16 { -2048i16 } else if x > 2047i16 { 2047i16 } else { x }
+}
+
+/// Encode signed 12-bit samples into PhysioNet Format 212 packed bytes (3 bytes per 2 samples).
+pub fn encode_format_212(samples: [i16]) -> Vec<u8> {
+    let n = samples.len()
+    let pairs = n / 2u64
+    let rem = n % 2u64
+    let out = std.bytes.Bytes.with_capacity(pairs * 3u64 + (if rem > 0u64 { 2u64 } else { 0u64 }))
+    for p in 0u64..pairs {
+        let s0 = (clamp_12(samples[p * 2u64]).to_i32() & 0x0FFFi32).to_u16()
+        let s1 = (clamp_12(samples[p * 2u64 + 1u64]).to_i32() & 0x0FFFi32).to_u16()
+        let b0 = (s0 & 0x00FFu16).to_u8()
+        let b1 = (((s0 >> 8u16) & 0x000Fu16) | (((s1 >> 8u16) & 0x000Fu16) << 4u16)).to_u8()
+        let b2 = (s1 & 0x00FFu16).to_u8()
+        out.push_byte(b0)
+        out.push_byte(b1)
+        out.push_byte(b2)
+    }
+    if rem > 0u64 {
+        let s0 = (clamp_12(samples[n - 1u64]).to_i32() & 0x0FFFi32).to_u16()
+        let b0 = (s0 & 0x00FFu16).to_u8()
+        let b1 = ((s0 >> 8u16) & 0x000Fu16).to_u8()
+        out.push_byte(b0)
+        out.push_byte(b1)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode PhysioNet Format 212 packed 12-bit signed samples.
+pub fn decode_format_212(raw: [u8], max_samples: u64) -> Vec<i16> fails { WfdbError } {
+    let out: Vec<i16> = []
+    let full_pairs = raw.len() / 3u64
+    let rem = raw.len() % 3u64
+    let avail = full_pairs * 2u64 + (if rem >= 2u64 { 1u64 } else { 0u64 })
+    let want = if max_samples == 0u64 { avail } else { max_samples }
+    if want > avail {
+        let need_bytes = if want > raw.len() {
+            std.u64.MAX
+        } else {
+            (want / 2u64) * 3u64 + (if (want % 2u64) == 1u64 { 2u64 } else { 0u64 })
+        }
+        fail .TruncatedData { expected_min: need_bytes, actual: raw.len() }
+    }
+    let i = 0u64
+    while out.len() < want {
+        let b0 = raw[i].to_u16()
+        let b1 = raw[i + 1u64].to_u16()
+        let s0 = sign_ext_12(b0 | ((b1 & 0x000Fu16) << 8u16))
+        out.push(s0)
+        if out.len() < want {
+            if i + 2u64 >= raw.len() {
+                fail .TruncatedData { expected_min: i + 3u64, actual: raw.len() }
+            }
+            let b2 = raw[i + 2u64].to_u16()
+            let s1 = sign_ext_12(b2 | ((b1 & 0x00F0u16) << 4u16))
+            out.push(s1)
+        }
+        i = i + 3u64
+    }
+    out
+}
+
+/// Decode PhysioNet Format 16 (signed 16-bit little-endian).
+pub fn decode_format_16(raw: [u8], max_samples: u64) -> Vec<i16> fails { WfdbError } {
+    let avail = raw.len() / 2u64
+    let want = if max_samples == 0u64 { avail } else { max_samples }
+    if want > avail {
+        let need_bytes = if want > (std.u64.MAX / 2u64) { std.u64.MAX } else { want * 2u64 }
+        fail .TruncatedData { expected_min: need_bytes, actual: raw.len() }
+    }
+    let out: Vec<i16> = Vec.with_capacity(want)
+    for i in 0u64..want {
+        let lo = raw[i * 2u64].to_u16()
+        let hi = raw[i * 2u64 + 1u64].to_u16()
+        let u = lo | (hi << 8u16)
+        out.push(u.to_i16())
+    }
+    out
+}
+
+/// Encode signed 16-bit little-endian Format 16 bytes.
+pub fn encode_format_16(samples: [i16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2u64)
+    for i in 0u64..samples.len() {
+        let u = samples[i].to_u16()
+        out.push_u16_le(u)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode PhysioNet Format 61 (signed 16-bit big-endian).
+pub fn decode_format_61(raw: [u8], max_samples: u64) -> Vec<i16> fails { WfdbError } {
+    let avail = raw.len() / 2u64
+    let want = if max_samples == 0u64 { avail } else { max_samples }
+    if want > avail {
+        let need_bytes = if want > (std.u64.MAX / 2u64) { std.u64.MAX } else { want * 2u64 }
+        fail .TruncatedData { expected_min: need_bytes, actual: raw.len() }
+    }
+    let out: Vec<i16> = Vec.with_capacity(want)
+    for i in 0u64..want {
+        let hi = raw[i * 2u64].to_u16()
+        let lo = raw[i * 2u64 + 1u64].to_u16()
+        let u = (hi << 8u16) | lo
+        out.push(u.to_i16())
+    }
+    out
+}
+
+/// Encode signed 16-bit big-endian Format 61 bytes.
+pub fn encode_format_61(samples: [i16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2u64)
+    for i in 0u64..samples.len() {
+        let u = samples[i].to_u16()
+        out.push_u16_be(u)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode one interleaved channel into physical units `(digital - baseline) / gain`.
+pub fn decode_channel_physical(
+    header: WfdbHeader,
+    raw: [u8],
+    channel: u64,
+) -> Vec<f64> fails { WfdbError } {
+    if channel >= header.num_signals {
+        fail .ChannelOutOfRange { channel: channel, num_signals: header.num_signals }
+    }
+    let spec = header.signals[channel]
+    if header.num_samples > 0u64 && header.num_samples > (std.u64.MAX / header.num_signals) {
+        fail .TruncatedData { expected_min: std.u64.MAX, actual: raw.len() }
+    }
+    let total_interleaved = header.num_samples * header.num_signals
+    if total_interleaved > raw.len() {
+        fail .TruncatedData { expected_min: total_interleaved, actual: raw.len() }
+    }
+    let all_dig = match spec.format {
+        16u64 => decode_format_16(raw, total_interleaved)?
+        212u64 => decode_format_212(raw, total_interleaved)?
+        61u64 => decode_format_61(raw, total_interleaved)?
+        other => fail .UnsupportedFormat { format: other },
+    }
+    let n_ch = all_dig.len() / header.num_signals
+    let phys: Vec<f64> = Vec.with_capacity(n_ch)
+    for i in 0u64..n_ch {
+        let idx = i * header.num_signals + channel
+        let dig = all_dig[idx].to_i64()
+        phys.push((dig - spec.baseline).to_f64() / spec.gain)
+    }
+    phys
+}
+
+// ============================================================================
+// 3. `.atr` MIT Annotation Bitstream Decoder
+// ============================================================================
+
+priv fn ann_symbol(code: u8) -> str {
+    match code {
+        1u8 => "N"
+        2u8 => "L"
+        3u8 => "R"
+        4u8 => "a"
+        5u8 => "V"
+        6u8 => "F"
+        7u8 => "J"
+        8u8 => "A"
+        9u8 => "S"
+        10u8 => "E"
+        11u8 => "j"
+        12u8 => "/"
+        13u8 => "Q"
+        14u8 => "~"
+        16u8 => "|"
+        28u8 => "+"
+        31u8 => "\""
+        _ => "?",
+    }
+}
+
+/// Decode a PhysioNet MIT `.atr` annotation bitstream into sample-indexed annotations.
+pub fn decode_annotations(raw: [u8]) -> Vec<WfdbAnnotation> {
+    let out: Vec<WfdbAnnotation> = []
+    let i = 0u64
+    let cur_sample: i64 = 0i64
+    while i + 1u64 < raw.len() {
+        let b0 = raw[i].to_u16()
+        let b1 = raw[i + 1u64].to_u16()
+        i = i + 2u64
+        let code = (b1 >> 2u16).to_u8()
+        let delta = ((b1 & 0x0003u16) << 8u16) | b0
+        if code == 0u8 && delta == 0u16 {
+            break
+        } else if code == 59u8 {
+            // SKIP: 4 bytes PDP-11 middle-endian signed 32-bit integer
+            if i + 3u64 >= raw.len() {
+                break
+            }
+            let s0 = raw[i].to_u32()
+            let s1 = raw[i + 1u64].to_u32()
+            let s2 = raw[i + 2u64].to_u32()
+            let s3 = raw[i + 3u64].to_u32()
+            i = i + 4u64
+            let skip_u32 = (s1 << 24u32) | (s0 << 16u32) | (s3 << 8u32) | s2
+            cur_sample = cur_sample + skip_u32.to_i32().to_i64()
+        } else if code == 60u8 || code == 61u8 || code == 62u8 {
+            // NUM / SUB / CHN metadata word attached to previous annotation
+            continue
+        } else if code == 63u8 {
+            // AUX string of `delta` bytes padded to even byte boundary
+            let aux_len = delta.to_u64()
+            if i + aux_len > raw.len() {
+                break
+            }
+            let ab = std.bytes.Bytes.with_capacity(aux_len)
+            for k in 0u64..aux_len {
+                let ch = raw[i + k]
+                if ch >= 32u8 && ch <= 126u8 {
+                    ab.push_byte(ch)
+                }
+            }
+            let aux_str = ab.to_str() catch { std.Malformed { .. } => "<non-ascii>" }
+            if !out.is_empty() {
+                let last = out.len() - 1u64
+                out[last].aux = aux_str
+            }
+            i = i + aux_len + (aux_len % 2u64)
+        } else {
+            cur_sample = cur_sample + delta.to_i64()
+            let s_idx = if cur_sample < 0i64 { 0u64 } else { cur_sample.to_u64() }
+            out.push(WfdbAnnotation {
+                sample: s_idx,
+                code: code,
+                symbol: ann_symbol(code),
+                aux: "",
+            })
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 4. Pan-Tompkins-Style QRS R-Peak Detector & HRV Metrics
+// ============================================================================
+
+/// Detect QRS R-peak sample indices and compute time-domain HRV metrics.
+pub fn analyze_ecg(samples: [f64], fs_hz: f64) -> EcgAnalysis fails { WfdbError } {
+    if !std.f64.is_finite(fs_hz) || fs_hz < 20.0 {
+        fail .InvalidParameter { detail: "sampling frequency fs_hz must be finite and >= 20" }
+    }
+    let n = samples.len()
+    if n < 32u64 {
+        fail .InvalidParameter { detail: "ECG signal must contain at least 32 samples" }
+    }
+
+    // 1. Remove DC mean
+    let mean = 0.0
+    for i in 0u64..n {
+        mean = mean + samples[i]
+    }
+    mean = mean / n.to_f64()
+    let xc: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        xc.push(samples[i] - mean)
+    }
+
+    // 2. Light 3-tap smoothing to suppress high-frequency jitter
+    let lp: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let prev = if i > 0u64 { xc[i - 1u64] } else { xc[0u64] }
+        let next = if i + 1u64 < n { xc[i + 1u64] } else { xc[n - 1u64] }
+        lp.push(0.25 * prev + 0.5 * xc[i] + 0.25 * next)
+    }
+
+    // 3. Five-point derivative + squaring (Pan-Tompkins energy curve)
+    let sq: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 4u64..n {
+        let d = (2.0 * lp[i] + lp[i - 1u64] - lp[i - 3u64] - 2.0 * lp[i - 4u64]) / 8.0
+        sq[i] = d * d
+    }
+
+    // 4. Moving-window integration (~120 ms)
+    let win = std.f64.round(fs_hz * 0.12).to_u64()
+    if win < 3u64 { win = 3u64 }
+    let mwi: Vec<f64> = Vec.filled(n, 0.0)
+    let run_sum = 0.0
+    for i in 0u64..n {
+        run_sum = run_sum + sq[i]
+        if i >= win {
+            run_sum = run_sum - sq[i - win]
+        }
+        mwi[i] = run_sum / win.to_f64()
+    }
+
+    // 5. Adaptive threshold with refractory period (240 ms)
+    let max_mwi = 0.0
+    for i in 0u64..n {
+        if mwi[i] > max_mwi { max_mwi = mwi[i] }
+    }
+    let threshold = max_mwi * 0.32
+    let refrac = std.f64.round(fs_hz * 0.24).to_u64()
+    let snap_rad = std.f64.round(fs_hz * 0.09).to_u64()
+    if snap_rad < 2u64 { snap_rad = 2u64 }
+
+    let r_peaks: Vec<u64> = []
+    let i = 1u64
+    let last_r = 0u64
+    let have_r = false
+    while i + 1u64 < n {
+        if mwi[i] > threshold && mwi[i] >= mwi[i - 1u64] && mwi[i] >= mwi[i + 1u64] {
+            if !have_r || (i >= last_r + refrac) {
+                // Snap back to absolute peak in centered raw ECG within ±snap_rad
+                let lo = if i > snap_rad { i - snap_rad } else { 0u64 }
+                let hi = if i + snap_rad < n { i + snap_rad } else { n - 1u64 }
+                let best_idx = i
+                let best_abs = std.f64.abs(xc[i])
+                for k in lo..=hi {
+                    let av = std.f64.abs(xc[k])
+                    if av > best_abs {
+                        best_abs = av
+                        best_idx = k
+                    }
+                }
+                if !have_r || best_idx >= last_r + refrac {
+                    r_peaks.push(best_idx)
+                    last_r = best_idx
+                    have_r = true
+                }
+                i = i + refrac / 2u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+
+    // 6. Compute RR intervals (ms) and time-domain HRV metrics
+    let rr_ms: Vec<f64> = []
+    for k in 1u64..r_peaks.len() {
+        let dt_ms = (r_peaks[k] - r_peaks[k - 1u64]).to_f64() * 1000.0 / fs_hz
+        rr_ms.push(dt_ms)
+    }
+
+    let mean_rr = 0.0
+    let mean_hr = 0.0
+    let sdnn = 0.0
+    let rmssd = 0.0
+    let pnn50 = 0.0
+    let m = rr_ms.len()
+    if m > 0u64 {
+        for k in 0u64..m {
+            mean_rr = mean_rr + rr_ms[k]
+        }
+        mean_rr = mean_rr / m.to_f64()
+        if mean_rr > 0.0 {
+            mean_hr = 60000.0 / mean_rr
+        }
+        if m >= 2u64 {
+            let var_s = 0.0
+            for k in 0u64..m {
+                let d = rr_ms[k] - mean_rr
+                var_s = var_s + d * d
+            }
+            sdnn = std.f64.sqrt(var_s / (m - 1u64).to_f64())
+
+            let sq_diff = 0.0
+            let nn50 = 0u64
+            for k in 1u64..m {
+                let diff = std.f64.abs(rr_ms[k] - rr_ms[k - 1u64])
+                sq_diff = sq_diff + diff * diff
+                if diff > 50.0 {
+                    nn50 = nn50 + 1u64
+                }
+            }
+            rmssd = std.f64.sqrt(sq_diff / (m - 1u64).to_f64())
+            pnn50 = (nn50.to_f64() / (m - 1u64).to_f64()) * 100.0
+        }
+    }
+
+    EcgAnalysis {
+        r_peaks: r_peaks,
+        rr_ms: rr_ms,
+        hrv: HrvMetrics {
+            beat_count: r_peaks.len(),
+            rr_count: m,
+            mean_rr_ms: mean_rr,
+            mean_hr_bpm: mean_hr,
+            sdnn_ms: sdnn,
+            rmssd_ms: rmssd,
+            pnn50_pct: pnn50,
+        },
+    }
+}
+
+// ============================================================================
+// 5. Synthetic ECG Generator (100% Synthetic, Zero PHI)
+// ============================================================================
+
+/// Generate a synthetic single-lead ECG record (header text + raw bytes + digital samples).
+/// Uses a clean Gaussian P-QRS-T morphology with subtle physiological sinus arrhythmia.
+pub fn generate_synthetic_ecg(
+    fs_hz: u64,
+    duration_sec: u64,
+    bpm: f64,
+    format: u64,
+) -> (str, Vec<u8>, Vec<i16>) fails { WfdbError } {
+    if fs_hz < 50u64 || duration_sec < 2u64 || bpm < 30.0 || bpm > 200.0 {
+        fail .InvalidParameter { detail: "synthetic ECG expects fs>=50, dur>=2s, bpm in 30..=200" }
+    }
+    let n = fs_hz * duration_sec
+    let period = 60.0 / bpm
+    let gain = 400.0
+    let dig: Vec<i16> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        let t = i.to_f64() / fs_hz.to_f64()
+        // Mild breathing sinus modulation (~0.04 s) so HRV SDNN/RMSSD are non-zero & realistic.
+        let warped = t + 0.025 * std.f64.sin(std.f64.TAU * 0.25 * t)
+        let phase = std.f64.rem_euclid(warped, period) / period
+        let d_p = (phase - 0.16) / 0.032
+        let d_q = (phase - 0.275) / 0.008
+        let d_r = (phase - 0.30) / 0.011
+        let d_s = (phase - 0.328) / 0.009
+        let d_t = (phase - 0.56) / 0.055
+
+        let mv = 0.14 * std.f64.exp(-0.5 * d_p * d_p)
+            - 0.18 * std.f64.exp(-0.5 * d_q * d_q)
+            + 1.35 * std.f64.exp(-0.5 * d_r * d_r)
+            - 0.28 * std.f64.exp(-0.5 * d_s * d_s)
+            + 0.32 * std.f64.exp(-0.5 * d_t * d_t)
+            + 0.02 * std.f64.sin(std.f64.TAU * 0.22 * t)
+
+        let raw_i = std.f64.round(mv * gain).to_i32()
+        let clamped = if format == 212u64 {
+            if raw_i < -2048i32 { -2048i32 } else if raw_i > 2047i32 { 2047i32 } else { raw_i }
+        } else {
+            if raw_i < -32768i32 { -32768i32 } else if raw_i > 32767i32 { 32767i32 } else { raw_i }
+        }
+        dig.push(clamped.to_i16())
+    }
+
+    let dat_bytes = match format {
+        16u64 => encode_format_16(dig.view_of())
+        212u64 => encode_format_212(dig.view_of())
+        61u64 => encode_format_61(dig.view_of())
+        other => fail .UnsupportedFormat { format: other },
+    }
+    let res_bits = if format == 212u64 { 12u64 } else { 16u64 }
+    let hea = "synth_ecg 1 $fs_hz $n\nsynth_ecg.dat $format ${gain.to_i64()}(0)/mV $res_bits 0 0 0 0 MLII\n"
+    (hea, dat_bytes, dig)
+}
+
+// ============================================================================
+// JSON API (Zero Host Capabilities)
+// ============================================================================
+
+priv fn write_err(mut w: std.json.Writer, msg: str) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("module", "blood_wfdb")
+    w.field_str("error", msg)
+    w.end_object()
+}
+
+/// Analyze a WFDB record from JSON `{ "hea": "...", "dat_b64": "...", "atr_b64"?: "...", "channel"?: 0 }`
+/// or generate & analyze a synthetic ECG preset `{ "preset": "synth_ecg", "fs": 250, "duration_sec": 10, "bpm": 72, "format": 212 }`.
+pub fn analyze_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.with_capacity(2048u64)
+    let val = std.json.Value.parse_bytes(input) catch {
+        std.json.Bad { .. } => {
+            write_err(mut w, "invalid UTF-8 JSON input")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+
+    let preset = match val.get_view("preset") {
+        .Some(pv) => pv.as_str() ?? ""
+        .None => ""
+    }
+    let hea_text = ""
+    let dat_bytes: Vec<u8> = []
+    let atr_bytes: Vec<u8> = []
+    let channel: u64 = match val.get_view("channel") {
+        .Some(cv) => cv.as_u64() ?? 0u64
+        .None => 0u64
+    }
+
+    if preset == "synth_ecg" {
+        let fs = match val.get_view("fs") { .Some(v) => v.as_u64() ?? 250u64, .None => 250u64 }
+        let dur = match val.get_view("duration_sec") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
+        let bpm = match val.get_view("bpm") { .Some(v) => v.as_f64() ?? 72.0, .None => 72.0 }
+        let fmt = match val.get_view("format") { .Some(v) => v.as_u64() ?? 212u64, .None => 212u64 }
+        let (h, d, _) = generate_synthetic_ecg(fs, dur, bpm, fmt) catch {
+            e => {
+                write_err(mut w, std.text.show(e))
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+        hea_text = h
+        dat_bytes = d
+    } else {
+        if val.get_view("hea") is .Some(hv) {
+            hea_text = hv.as_str() ?? ""
+        } else {
+            write_err(mut w, "expected 'hea' + 'dat_b64' or preset='synth_ecg'")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+        if val.get_view("dat_b64") is .Some(dv) {
+            let b64 = dv.as_str() ?? ""
+            dat_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+                std.Malformed { .. } => {
+                    write_err(mut w, "invalid base64 in 'dat_b64'")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+        } else {
+            write_err(mut w, "missing required field 'dat_b64'")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+        if val.get_view("atr_b64") is .Some(av) {
+            let ab64 = av.as_str() ?? ""
+            if !ab64.is_empty() {
+                atr_bytes = std.enc.base64_decode_vec(std.bytes.of_str(ab64).view_of(), .Standard) catch {
+                    std.Malformed { .. } => {
+                        write_err(mut w, "invalid base64 in 'atr_b64'")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                }
+            }
+        }
+    }
+
+    let hdr = parse_header(hea_text) catch {
+        e => {
+            write_err(mut w, std.text.show(e))
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    let phys = decode_channel_physical(hdr, dat_bytes.view_of(), channel) catch {
+        e => {
+            write_err(mut w, std.text.show(e))
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    let ecg = analyze_ecg(phys.view_of(), hdr.fs_hz) catch {
+        e => {
+            write_err(mut w, std.text.show(e))
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    let anns = if atr_bytes.is_empty() { [] } else { decode_annotations(atr_bytes.view_of()) }
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("module", "blood_wfdb")
+    w.field_str("recordName", hdr.record_name)
+    w.field_u64("numSignals", hdr.num_signals)
+    w.field_u64("format", hdr.signals[channel].format)
+    w.field_f64("fsHz", hdr.fs_hz)
+    w.field_u64("sampleCount", phys.len())
+    w.field_u64("beatCount", ecg.hrv.beat_count)
+    w.field_f64("meanHrBpm", ecg.hrv.mean_hr_bpm)
+    w.field_f64("meanRrMs", ecg.hrv.mean_rr_ms)
+    w.field_f64("sdnnMs", ecg.hrv.sdnn_ms)
+    w.field_f64("rmssdMs", ecg.hrv.rmssd_ms)
+    w.field_f64("pnn50Pct", ecg.hrv.pnn50_pct)
+
+    w.key("rPeaks")
+    w.begin_array()
+    for i in 0u64..ecg.r_peaks.len() { w.u64(ecg.r_peaks[i]) }
+    w.end_array()
+
+    w.key("annotations")
+    w.begin_array()
+    for i in 0u64..anns.len() {
+        w.begin_object()
+        w.field_u64("sample", anns[i].sample)
+        w.field_u64("code", anns[i].code.to_u64())
+        w.field_str("symbol", anns[i].symbol)
+        w.field_str("aux", anns[i].aux)
+        w.end_object()
+    }
+    w.end_array()
+
+    // Emit compact peak-preserving downsampled preview (<= 240 bins) for pure SVG rendering.
+    // Within each bin, select the sample with largest |mV| so sharp QRS R-peaks are never dropped.
+    let step = if phys.len() > 240u64 { (phys.len() + 239u64) / 240u64 } else { 1u64 }
+    w.field_u64("previewStep", step)
+    w.key("previewMv")
+    w.begin_array()
+    let pi = 0u64
+    while pi < phys.len() {
+        let end = if pi + step < phys.len() { pi + step } else { phys.len() }
+        let best_v = phys[pi]
+        let best_abs = std.f64.abs(best_v)
+        for bi in (pi + 1u64)..end {
+            let av = std.f64.abs(phys[bi])
+            if av > best_abs {
+                best_abs = av
+                best_v = phys[bi]
+            }
+        }
+        w.f64(best_v)
+        pi = pi + step
+    }
+    w.end_array()
+
+    w.end_object()
+    out.push_bytes(w.view_of())
+}

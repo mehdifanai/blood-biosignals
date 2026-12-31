@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'">
+  <title>blood-biosignals v0.1.0 — Zero-Import WASM Biosignals &amp; Biostatistics Studio</title>
+  <meta name="description" content="Six pure-Blood (v0.0.28) zero-capability (caps: []) packages for SDC, Biostatistics, BIDS, WFDB ECG/HRV, LSL XDF, and C3D running 100% client-side in zero-import WebAssembly.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 64 64" width="28" height="28" aria-hidden="true">
+          <path d="M32 6C32 6 13 27.2 13 40.2C13 50.9 21.5 58 32 58C42.5 58 51 50.9 51 40.2C51 27.2 32 6 32 6Z" fill="currentColor"/>
+          <path d="M18 42H25L28 35L32 48L36 29L39 42H46" stroke="#faf8f5" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        </svg>
+        <span class="brand-name">blood-biosignals</span>
+        <span class="pill pill-accent">v0.1.0</span>
+        <span class="pill">caps: []</span>
+      </div>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="#studio">Studio</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/mehdifanai/blood-biosignals" rel="noopener noreferrer">GitHub</a>
+        <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="Switch color theme">Light mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" aria-labelledby="hero-heading">
+      <h1 id="hero-heading">Six Zero-Capability Biosignal &amp; Biostatistics Engines in One Zero-Import WebAssembly Module</h1>
+      <p class="lead">
+        Pure-Blood (<code>v0.0.28</code>) workspace bundling <code>blood_sdc</code>, <code>blood_biostat</code>, <code>blood_bids</code>, <code>blood_wfdb</code>, <code>blood_xdf</code>, and <code>blood_c3d</code> into a standalone <code>119.8 KiB</code> Brotli (<code>313.6 KiB</code> raw) WASM module with <code>0</code> host imports.
+      </p>
+      <div class="status-line" role="status" aria-live="polite">
+        <span class="pill pill-status" id="wasm-status">loading blood_biosignals.wasm...</span>
+        <span class="status-note">100% client-side execution · synthetic data only · research-only, non-diagnostic (pre-alpha Blood 0.0.28)</span>
+      </div>
+    </section>
+
+    <section id="studio" class="panel" aria-labelledby="studio-heading">
+      <div class="panel-head">
+        <h2 id="studio-heading">Interactive WASM Studio</h2>
+        <div class="run-meta">
+          <span class="pill" id="export-badge">sdc_suppress</span>
+          <span class="mono tabular muted" id="latency-readout">—</span>
+        </div>
+      </div>
+
+      <div class="tablist" role="tablist" aria-label="blood-biosignals packages">
+        <button type="button" role="tab" id="tab-sdc" aria-controls="workbench" aria-selected="true" class="tab-btn is-active" data-tab="sdc">SDC</button>
+        <button type="button" role="tab" id="tab-biostat" aria-controls="workbench" aria-selected="false" class="tab-btn" data-tab="biostat">Biostat</button>
+        <button type="button" role="tab" id="tab-bids" aria-controls="workbench" aria-selected="false" class="tab-btn" data-tab="bids">BIDS</button>
+        <button type="button" role="tab" id="tab-wfdb" aria-controls="workbench" aria-selected="false" class="tab-btn" data-tab="wfdb">WFDB</button>
+        <button type="button" role="tab" id="tab-xdf" aria-controls="workbench" aria-selected="false" class="tab-btn" data-tab="xdf">XDF</button>
+        <button type="button" role="tab" id="tab-c3d" aria-controls="workbench" aria-selected="false" class="tab-btn" data-tab="c3d">C3D</button>
+      </div>
+
+      <div id="workbench" role="tabpanel" aria-labelledby="tab-sdc" class="workbench">
+        <div class="toolbar">
+          <div id="preset-group" class="segmented" role="group" aria-label="Synthetic presets"></div>
+          <button type="button" id="btn-run" class="btn btn-primary">Run WASM Export</button>
+        </div>
+
+        <div class="split-grid">
+          <div class="pane-col pane-input">
+            <div class="pane-bar">
+              <label for="json-input" class="pane-label">JSON Request (100% Synthetic)</label>
+              <span class="mono tabular muted" id="input-bytes">0 B</span>
+            </div>
+            <textarea id="json-input" class="code-input" spellcheck="false" placeholder="Enter synthetic JSON payload..."></textarea>
+          </div>
+
+          <div class="pane-col pane-output">
+            <div class="pane-bar">
+              <h3 class="pane-label" id="viz-title">Visual Summary</h3>
+              <span class="mono tabular muted" id="output-bytes">0 B</span>
+            </div>
+            <div id="viz-area" class="viz-area"></div>
+            <details class="json-drawer">
+              <summary>Raw JSON Output</summary>
+              <pre id="json-output" class="code-output">{}</pre>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="panel" aria-labelledby="bench-heading">
+      <div class="panel-head">
+        <h2 id="bench-heading">Measured Footprint &amp; Benchmarks</h2>
+        <span class="mono tabular muted">Windows x64 · 1,000 iters · 0 host imports</span>
+      </div>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Measured footprint and benchmarks table">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">Workload</th>
+              <th scope="col" class="num">Blood WASM</th>
+              <th scope="col" class="num">Node.js v24.24.0</th>
+              <th scope="col" class="num">Python 3.15.3</th>
+              <th scope="col" class="num">CLI Cold Start</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>biostat_fisher</code> (2x2 exact)</td>
+              <td class="num mono tabular"><strong>6.84 µs</strong> (146,210/s)</td>
+              <td class="num mono tabular">13.55 µs (73,827/s)</td>
+              <td class="num mono tabular">35.02 µs (math-only)</td>
+              <td class="num mono tabular">5.60 ms</td>
+            </tr>
+            <tr>
+              <td><code>biostat_meta_reml</code> (4 studies)</td>
+              <td class="num mono tabular"><strong>10.37 µs</strong> (96,469/s)</td>
+              <td class="num mono tabular">—</td>
+              <td class="num mono tabular">—</td>
+              <td class="num mono tabular">—</td>
+            </tr>
+            <tr>
+              <td><code>sdc_suppress</code> (3x3 + leak audit + DP)</td>
+              <td class="num mono tabular">11.11 µs (90,033/s)</td>
+              <td class="num mono tabular"><strong>5.29 µs</strong> (189,168/s)</td>
+              <td class="num mono tabular">—</td>
+              <td class="num mono tabular">5.29 ms</td>
+            </tr>
+            <tr>
+              <td><code>wfdb_synth_212_hrv</code> (6 s @ 250 Hz)</td>
+              <td class="num mono tabular"><strong>110.76 µs</strong> (9,029/s)</td>
+              <td class="num mono tabular">—</td>
+              <td class="num mono tabular">—</td>
+              <td class="num mono tabular">5.77 ms</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="bench-foot">
+        Module size: <code>321,079 B</code> raw (<code>313.6 KiB</code>) · <code>148,304 B</code> gzip · <code>122,659 B</code> Brotli (<code>119.8 KiB</code>) · Python numerical parity delta: <code>0.0</code> across Fisher, CMH/RBG, Wilson, Clopper-Pearson, KM/Log-Rank, REML, and E-values.
+      </p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <p>MIT License &copy; 2026 Mehdi Fanai · Pre-alpha Blood <code>v0.0.28</code> · Synthetic data only; non-diagnostic research software.</p>
+      <a href="https://github.com/mehdifanai/blood-biosignals" rel="noopener noreferrer">Source &amp; Package Docs</a>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

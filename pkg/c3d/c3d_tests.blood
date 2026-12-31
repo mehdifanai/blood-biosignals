@@ -1,0 +1,75 @@
+namespace blood_c3d
+
+test "synthetic c3d ieee le round-trip and tremor/cadence kinematics" {
+    let raw = generate_synthetic_c3d(60.0, 4.0, 112.0, 5.0, false)
+    let c3d = parse_c3d(raw.view_of())?
+    assert c3d.processor == .IntelIeeeLe
+    assert c3d.point_count == 3u64
+    assert c3d.analog_channels == 2u64
+    assert c3d.frame_count == 240u64
+    assert c3d.marker_labels[0u64] == "RHEE"
+    assert c3d.marker_labels[2u64] == "RHAND"
+    let kin = compute_kinematics(c3d)
+    assert kin.stride_count >= 2u64
+    assert kin.cadence_spm > 95.0 && kin.cadence_spm < 130.0
+    assert kin.tremor_peak_hz > 4.5 && kin.tremor_peak_hz < 5.5
+    assert kin.peak_grf > 600.0
+}
+
+test "synthetic c3d dec pdp-11 float round-trip matches ieee kinematics" {
+    let raw = generate_synthetic_c3d(60.0, 4.0, 108.0, 6.0, true)
+    let c3d = parse_c3d(raw.view_of())?
+    assert c3d.processor == .DecPdp11
+    let kin = compute_kinematics(c3d)
+    assert kin.tremor_peak_hz > 5.4 && kin.tremor_peak_hz < 6.6
+    assert kin.peak_grf > 600.0
+}
+
+test "verify_property_dec_f32_round_trip" {
+    verify.property(seed: 20260801u64, trials: 150u64) { mut t =>
+        let sign = if t.pick(2u64) == 0u64 { 1.0 } else { -1.0 }
+        let mag = (1u64 + t.pick(50000u64)).to_f64() / 100.0
+        let x = (sign * mag).to_f32()
+        let (b0, b1, b2, b3) = encode_dec_f32(x)
+        let back = decode_dec_f32(b0, b1, b2, b3)
+        assert std.f32.abs(back - x) <= std.f32.abs(x) * 1.0e-6f32 + 1.0e-6f32
+        true
+    }
+}
+
+test "verify_property_truncated_c3d_never_traps" {
+    verify.property(seed: 20260802u64, trials: 100u64) { mut t =>
+        let n = t.pick(511u64)
+        let buf = Vec.filled(n, 0u8)
+        if n > 1u64 { buf[1u64] = 80u8 }
+        let res = try parse_c3d(buf.view_of())
+        match res {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+    }
+}
+
+test "c3d rejects bad analog spf ratio and out-of-range synth_gait params" {
+    let raw = Vec.filled(1060u64, 0u8)
+    raw[0u64] = 2u8
+    raw[1u64] = 80u8
+    raw[2u64] = 1u8
+    raw[4u64] = 5u8  // analog_per_frame = 5
+    raw[6u64] = 1u8  // first_frame = 1
+    raw[8u64] = 1u8  // last_frame = 1
+    raw[16u64] = 3u8 // data_block = 3
+    raw[18u64] = 2u8 // analog_spf = 2 (5 % 2 != 0)
+    raw[512u64] = 1u8
+    raw[513u64] = 80u8
+    raw[514u64] = 1u8
+    raw[515u64] = 84u8
+    assert (try parse_c3d(raw.view_of())) is .Err(.InvalidHeader { .. })
+
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_gait\",\"frame_rate\":-10}").view_of(), mut out)
+    assert out.to_str()?.contains("\"ok\":false")
+    let out2 = std.bytes.Bytes.with_capacity(128u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_gait\",\"frame_rate\":100,\"duration_sec\":10000}").view_of(), mut out2)
+    assert out2.to_str()?.contains("\"ok\":false")
+}

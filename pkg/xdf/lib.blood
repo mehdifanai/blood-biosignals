@@ -1,0 +1,719 @@
+namespace blood_xdf
+
+pub const VERSION: str = "0.1.0"
+
+/// Typed error taxonomy for LSL XDF binary parsing and clock synchronization.
+@derive(Show, Eq)
+pub enum XdfError {
+    BadMagic,
+    TruncatedChunk { offset: u64, needed: u64, actual: u64 },
+    InvalidVarlen { value: u8 },
+    UnsupportedFormat { format: str },
+    InvalidParameter { detail: str },
+}
+
+/// Supported LSL XDF sample channel formats.
+@derive(Copy, Show, Eq)
+pub enum ChannelFormat {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Double64,
+    StringFmt,
+    Unknown,
+}
+
+/// Raw clock offset measurement chunk (tag 4).
+@derive(Copy, Show)
+pub struct ClockOffsetSample {
+    pub stream_id: u32,
+    pub collection_time: f64,
+    pub offset_value: f64,
+}
+
+/// Per-stream parsed metadata and sample summary.
+@derive(Show)
+pub struct XdfStreamInfo {
+    pub stream_id: u32,
+    pub name: str,
+    pub stream_type: str,
+    pub channel_count: u64,
+    pub nominal_srate: f64,
+    pub channel_format: ChannelFormat,
+    pub format_name: str,
+    pub sample_count: u64,
+    pub string_samples: u64,
+    pub footer_sample_count: u64,
+    pub has_footer: bool,
+    pub first_timestamp: f64,
+    pub last_timestamp: f64,
+    pub has_timestamps: bool,
+    pub raw_timestamps: Vec<f64>,
+    pub synced_timestamps: Vec<f64>,
+    pub raw_offsets: Vec<ClockOffsetSample>,
+    pub outliers_removed: u64,
+    pub monotonic_after_sync: bool,
+    pub preview_ch0: Vec<f64>,
+}
+
+/// Parsed XDF file descriptor and chunk statistics.
+@derive(Show)
+pub struct XdfFile {
+    pub file_header_xml: str,
+    pub version: str,
+    pub total_chunks: u64,
+    pub boundary_chunks: u64,
+    pub clock_offset_chunks: u64,
+    pub streams: Vec<XdfStreamInfo>,
+}
+
+// ============================================================================
+// Little-Endian Binary Helpers
+// ============================================================================
+
+priv fn read_u16_le_bounded(raw: [u8], pos: u64, limit: u64) -> u16 fails { XdfError } {
+    if pos > limit || (limit - pos) < 2u64 {
+        fail .TruncatedChunk { offset: pos, needed: 2u64, actual: limit }
+    }
+    raw[pos].to_u16() | (raw[pos + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le_bounded(raw: [u8], pos: u64, limit: u64) -> u32 fails { XdfError } {
+    if pos > limit || (limit - pos) < 4u64 {
+        fail .TruncatedChunk { offset: pos, needed: 4u64, actual: limit }
+    }
+    raw[pos].to_u32()
+        | (raw[pos + 1u64].to_u32() << 8u32)
+        | (raw[pos + 2u64].to_u32() << 16u32)
+        | (raw[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_bounded(raw: [u8], pos: u64, limit: u64) -> u64 fails { XdfError } {
+    if pos > limit || (limit - pos) < 8u64 {
+        fail .TruncatedChunk { offset: pos, needed: 8u64, actual: limit }
+    }
+    let v = 0u64
+    for i in 0u64..8u64 {
+        v = v | (raw[pos + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn read_f32_le_bounded(raw: [u8], pos: u64, limit: u64) -> f32 fails { XdfError } {
+    let bits = read_u32_le_bounded(raw, pos, limit)?
+    std.f32.from_bits(bits)
+}
+
+priv fn read_f64_le_bounded(raw: [u8], pos: u64, limit: u64) -> f64 fails { XdfError } {
+    let bits = read_u64_le_bounded(raw, pos, limit)?
+    std.f64.from_bits(bits)
+}
+
+priv fn read_varlen_bounded(raw: [u8], pos: u64, limit: u64) -> (u64, u64) fails { XdfError } {
+    if pos >= limit {
+        fail .TruncatedChunk { offset: pos, needed: 1u64, actual: limit }
+    }
+    let nbytes = raw[pos]
+    let p = pos + 1u64
+    match nbytes {
+        1u8 => {
+            if p >= limit {
+                fail .TruncatedChunk { offset: p, needed: 1u64, actual: limit }
+            }
+            (raw[p].to_u64(), p + 1u64)
+        }
+        4u8 => {
+            let v = read_u32_le_bounded(raw, p, limit)?
+            (v.to_u64(), p + 4u64)
+        }
+        8u8 => {
+            let v = read_u64_le_bounded(raw, p, limit)?
+            (v, p + 8u64)
+        }
+        other => fail .InvalidVarlen { value: other },
+    }
+}
+
+priv fn read_ascii_utf8(raw: [u8], start: u64, end: u64) -> str fails { XdfError } {
+    if end > raw.len() || end < start {
+        fail .TruncatedChunk { offset: start, needed: if end >= start { end - start } else { 0u64 }, actual: raw.len() }
+    }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(raw[i])
+    }
+    b.to_str() catch { std.Malformed { .. } => fail .InvalidParameter { detail: "invalid UTF-8 in XDF XML chunk" } }
+}
+
+priv fn xml_tag_value(xml: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let s = xml.find(open) catch { NotFound { .. } => return "" }
+    let start = s + open.len()
+    let e = xml.find_from(close, start) catch { NotFound { .. } => return "" }
+    if e < start { "" } else { xml[start..e].trim().clone() }
+}
+
+priv fn xml_attr_version(xml: str) -> str {
+    let key = "version=\""
+    let s = xml.find(key) catch { NotFound { .. } => return "1.0" }
+    let start = s + key.len()
+    let e = xml.find_from("\"", start) catch { NotFound { .. } => return "1.0" }
+    if e > start { xml[start..e].clone() } else { "1.0" }
+}
+
+priv fn parse_format_name(s: str) -> (ChannelFormat, str) {
+    match s.trim() {
+        "int8" => (.Int8, "int8")
+        "int16" => (.Int16, "int16")
+        "int32" => (.Int32, "int32")
+        "int64" => (.Int64, "int64")
+        "float32" => (.Float32, "float32")
+        "double64" => (.Double64, "double64")
+        "string" => (.StringFmt, "string")
+        other => (.Unknown, other.clone()),
+    }
+}
+
+priv fn find_stream_idx(streams: [XdfStreamInfo], id: u32) -> Option<u64> {
+    for i in 0u64..streams.len() {
+        if streams[i].stream_id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Deterministic Piecewise Linear Clock-Offset Jitter Despiker
+// ============================================================================
+
+priv fn sort_offsets(mut xs: Vec<ClockOffsetSample>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].collection_time > cur.collection_time {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = cur
+    }
+}
+
+priv fn median_f64(vals: [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0
+    }
+    let tmp = vals.to_vec()
+    std.slice.sort_f64(mut tmp.items.slice_mut(0u64, tmp.len()))
+    let n = tmp.len()
+    if (n % 2u64) == 1u64 {
+        tmp[n / 2u64]
+    } else {
+        0.5 * (tmp[n / 2u64 - 1u64] + tmp[n / 2u64])
+    }
+}
+
+/// Filter clock-offset outlier spikes via median + MAD and apply piecewise linear interpolation
+/// to raw timestamps. Returns `(synced_timestamps, outliers_removed, monotonic_ok)`.
+pub fn despike_and_sync_timestamps(
+    raw_ts: [f64],
+    offsets_in: [ClockOffsetSample],
+) -> (Vec<f64>, u64, bool) {
+    if offsets_in.is_empty() {
+        let out = raw_ts.to_vec()
+        let mono = is_non_decreasing(out.view_of())
+        return (out, 0u64, mono)
+    }
+    let sorted = offsets_in.to_vec()
+    sort_offsets(mut sorted)
+
+    let inliers: Vec<ClockOffsetSample> = []
+    let outliers_removed = 0u64
+    if sorted.len() >= 4u64 {
+        let ov: Vec<f64> = []
+        for i in 0u64..sorted.len() {
+            ov.push(sorted[i].offset_value)
+        }
+        let med = median_f64(ov.view_of())
+        let abs_dev: Vec<f64> = []
+        for i in 0u64..ov.len() {
+            abs_dev.push(std.f64.abs(ov[i] - med))
+        }
+        let mad = 1.4826 * median_f64(abs_dev.view_of())
+        let thresh = if 3.5 * mad > 0.005 { 3.5 * mad } else { 0.005 }
+        for i in 0u64..sorted.len() {
+            if std.f64.abs(sorted[i].offset_value - med) <= thresh {
+                inliers.push(sorted[i])
+            } else {
+                outliers_removed = outliers_removed + 1u64
+            }
+        }
+        if inliers.is_empty() {
+            inliers.push(sorted[0u64])
+            outliers_removed = sorted.len() - 1u64
+        }
+    } else {
+        inliers = sorted
+    }
+
+    let synced: Vec<f64> = Vec.with_capacity(raw_ts.len())
+    let prev_t = std.f64.NEG_INFINITY
+    let mono = true
+    for i in 0u64..raw_ts.len() {
+        let t = raw_ts[i]
+        let off = interp_offset(inliers.view_of(), t)
+        let ts = t + off
+        if i > 0u64 && ts < prev_t {
+            // Clamp tiny sub-microsecond clock-rate wobble only if checked explicitly? No: report honestly.
+            mono = false
+        }
+        prev_t = ts
+        synced.push(ts)
+    }
+    (synced, outliers_removed, mono)
+}
+
+priv fn interp_offset(pts: [ClockOffsetSample], t: f64) -> f64 {
+    let n = pts.len()
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 || t <= pts[0u64].collection_time {
+        return pts[0u64].offset_value
+    }
+    if t >= pts[n - 1u64].collection_time {
+        return pts[n - 1u64].offset_value
+    }
+    for i in 1u64..n {
+        let p0 = pts[i - 1u64]
+        let p1 = pts[i]
+        if t <= p1.collection_time {
+            let dt = p1.collection_time - p0.collection_time
+            if dt <= 0.0 {
+                return p0.offset_value
+            }
+            let frac = (t - p0.collection_time) / dt
+            return p0.offset_value + frac * (p1.offset_value - p0.offset_value)
+        }
+    }
+    pts[n - 1u64].offset_value
+}
+
+priv fn is_non_decreasing(ts: [f64]) -> bool {
+    for i in 1u64..ts.len() {
+        if ts[i] < ts[i - 1u64] {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// XDF Binary Chunk Parser
+// ============================================================================
+
+/// Parse an LSL XDF binary buffer (`XDF:` magic + variable-length chunks).
+pub fn parse_xdf(raw: [u8]) -> XdfFile fails { XdfError } {
+    if raw.len() < 4u64 || raw[0u64] != 88u8 || raw[1u64] != 68u8 || raw[2u64] != 70u8 || raw[3u64] != 58u8 {
+        fail .BadMagic
+    }
+    let pos = 4u64
+    let file_xml = ""
+    let version = "1.0"
+    let total_chunks = 0u64
+    let boundary_chunks = 0u64
+    let clock_chunks = 0u64
+    let streams: Vec<XdfStreamInfo> = []
+
+    while pos < raw.len() {
+        let (chunk_len, after_len) = read_varlen_bounded(raw, pos, raw.len())?
+        if chunk_len < 2u64 || chunk_len > (raw.len() - after_len) {
+            fail .TruncatedChunk { offset: after_len, needed: chunk_len, actual: raw.len() }
+        }
+        let chunk_end = after_len + chunk_len
+        let tag = read_u16_le_bounded(raw, after_len, chunk_end)?
+        let payload = after_len + 2u64
+        total_chunks = total_chunks + 1u64
+
+        match tag {
+            1u16 => {
+                // FileHeader
+                file_xml = read_ascii_utf8(raw, payload, chunk_end)?
+                version = xml_attr_version(file_xml)
+            }
+            2u16 => {
+                // StreamHeader
+                let sid = read_u32_le_bounded(raw, payload, chunk_end)?
+                let xml = read_ascii_utf8(raw, payload + 4u64, chunk_end)?
+                let sname = xml_tag_value(xml, "name")
+                let stype = xml_tag_value(xml, "type")
+                let ch_cnt = std.num.parse_u64(xml_tag_value(xml, "channel_count")) catch {
+                    std.Malformed { .. } => 1u64
+                    std.Overflow { .. } => 1u64
+                }
+                let srate = std.num.parse_f64(xml_tag_value(xml, "nominal_srate")) catch {
+                    std.Malformed { .. } => 0.0
+                }
+                let (cfmt, fname) = parse_format_name(xml_tag_value(xml, "channel_format"))
+                streams.push(XdfStreamInfo {
+                    stream_id: sid,
+                    name: sname,
+                    stream_type: stype,
+                    channel_count: ch_cnt,
+                    nominal_srate: srate,
+                    channel_format: cfmt,
+                    format_name: fname,
+                    sample_count: 0u64,
+                    string_samples: 0u64,
+                    footer_sample_count: 0u64,
+                    has_footer: false,
+                    first_timestamp: 0.0,
+                    last_timestamp: 0.0,
+                    has_timestamps: false,
+                    raw_timestamps: [],
+                    synced_timestamps: [],
+                    raw_offsets: [],
+                    outliers_removed: 0u64,
+                    monotonic_after_sync: true,
+                    preview_ch0: [],
+                })
+            }
+            3u16 => {
+                // Samples
+                let sid = read_u32_le_bounded(raw, payload, chunk_end)?
+                let (n_samples, p_in) = read_varlen_bounded(raw, payload + 4u64, chunk_end)?
+                let p = p_in
+                if find_stream_idx(streams.view_of(), sid) is .Some(idx) {
+                    let ch_cnt = streams[idx].channel_count
+                    let cfmt = streams[idx].channel_format
+                    let srate = streams[idx].nominal_srate
+                    for _si in 0u64..n_samples {
+                        if p >= chunk_end {
+                            fail .TruncatedChunk { offset: p, needed: 1u64, actual: chunk_end }
+                        }
+                        let tlen = raw[p]
+                        p = p + 1u64
+                        let ts = if tlen == 8u8 {
+                            let tv = read_f64_le_bounded(raw, p, chunk_end)?
+                            p = p + 8u64
+                            tv
+                        } else if tlen == 0u8 {
+                            if streams[idx].has_timestamps && srate > 0.0 {
+                                streams[idx].last_timestamp + 1.0 / srate
+                            } else {
+                                streams[idx].sample_count.to_f64()
+                            }
+                        } else {
+                            fail .InvalidVarlen { value: tlen }
+                        }
+                        if !streams[idx].has_timestamps {
+                            streams[idx].first_timestamp = ts
+                            streams[idx].has_timestamps = true
+                        }
+                        streams[idx].last_timestamp = ts
+                        streams[idx].raw_timestamps.push(ts)
+                        streams[idx].sample_count = streams[idx].sample_count + 1u64
+
+                        for ch in 0u64..ch_cnt {
+                            let val_f64 = 0.0
+                            match cfmt {
+                                .Int8 => {
+                                    if p >= chunk_end { fail .TruncatedChunk { offset: p, needed: 1u64, actual: chunk_end } }
+                                    val_f64 = raw[p].to_i8().to_f64()
+                                    p = p + 1u64
+                                }
+                                .Int16 => {
+                                    let u = read_u16_le_bounded(raw, p, chunk_end)?
+                                    val_f64 = u.to_i16().to_f64()
+                                    p = p + 2u64
+                                }
+                                .Int32 => {
+                                    let u = read_u32_le_bounded(raw, p, chunk_end)?
+                                    val_f64 = u.to_i32().to_f64()
+                                    p = p + 4u64
+                                }
+                                .Int64 => {
+                                    let u = read_u64_le_bounded(raw, p, chunk_end)?
+                                    val_f64 = u.to_i64().to_f64()
+                                    p = p + 8u64
+                                }
+                                .Float32 => {
+                                    val_f64 = read_f32_le_bounded(raw, p, chunk_end)?.to_f64()
+                                    p = p + 4u64
+                                }
+                                .Double64 => {
+                                    val_f64 = read_f64_le_bounded(raw, p, chunk_end)?
+                                    p = p + 8u64
+                                }
+                                .StringFmt => {
+                                    let (slen, sp) = read_varlen_bounded(raw, p, chunk_end)?
+                                    if slen > (chunk_end - sp) {
+                                        fail .TruncatedChunk { offset: sp, needed: slen, actual: chunk_end }
+                                    }
+                                    p = sp + slen
+                                    streams[idx].string_samples = streams[idx].string_samples + 1u64
+                                }
+                                .Unknown => fail .UnsupportedFormat { format: streams[idx].format_name.clone() },
+                            }
+                            if ch == 0u64 && streams[idx].preview_ch0.len() < 128u64 && cfmt != .StringFmt {
+                                streams[idx].preview_ch0.push(val_f64)
+                            }
+                        }
+                    }
+                }
+            }
+            4u16 => {
+                // ClockOffset
+                let sid = read_u32_le_bounded(raw, payload, chunk_end)?
+                let ctime = read_f64_le_bounded(raw, payload + 4u64, chunk_end)?
+                let off_v = read_f64_le_bounded(raw, payload + 12u64, chunk_end)?
+                clock_chunks = clock_chunks + 1u64
+                if find_stream_idx(streams.view_of(), sid) is .Some(idx) {
+                    streams[idx].raw_offsets.push(ClockOffsetSample {
+                        stream_id: sid,
+                        collection_time: ctime,
+                        offset_value: off_v,
+                    })
+                }
+            }
+            5u16 => {
+                boundary_chunks = boundary_chunks + 1u64
+            }
+            6u16 => {
+                // StreamFooter
+                let sid = read_u32_le_bounded(raw, payload, chunk_end)?
+                let xml = read_ascii_utf8(raw, payload + 4u64, chunk_end)?
+                if find_stream_idx(streams.view_of(), sid) is .Some(idx) {
+                    streams[idx].has_footer = true
+                    streams[idx].footer_sample_count = std.num.parse_u64(xml_tag_value(xml, "sample_count")) catch {
+                        std.Malformed { .. } => streams[idx].sample_count
+                        std.Overflow { .. } => streams[idx].sample_count
+                    }
+                }
+            }
+            _ => ()
+        }
+        pos = chunk_end
+    }
+
+    // Apply deterministic piecewise linear clock-offset despiking to each stream.
+    for i in 0u64..streams.len() {
+        let (synced, dropped, mono) = despike_and_sync_timestamps(
+            streams[i].raw_timestamps.view_of(),
+            streams[i].raw_offsets.view_of(),
+        )
+        streams[i].synced_timestamps = synced
+        streams[i].outliers_removed = dropped
+        streams[i].monotonic_after_sync = mono
+    }
+
+    XdfFile {
+        file_header_xml: file_xml,
+        version: version,
+        total_chunks: total_chunks,
+        boundary_chunks: boundary_chunks,
+        clock_offset_chunks: clock_chunks,
+        streams: streams,
+    }
+}
+
+// ============================================================================
+// Synthetic XDF Builder (100% Synthetic, Zero PHI)
+// ============================================================================
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: u16, payload: [u8]) {
+    let clen = payload.len() + 2u64
+    if clen <= 255u64 {
+        out.push_byte(1u8)
+        out.push_byte(clen.to_u8())
+    } else {
+        out.push_byte(4u8)
+        out.push_u32_le(clen.to_u32())
+    }
+    out.push_u16_le(tag)
+    out.push_bytes(payload)
+}
+
+/// Build a valid synthetic XDF v1.0 binary with float32 EEG + string Marker stream,
+/// optional injected clock-offset jitter spike, Boundary chunk, and StreamFooter.
+pub fn generate_synthetic_xdf(inject_spike: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("XDF:")
+
+    // Tag 1: FileHeader
+    let fh = std.bytes.of_str("<?xml version=\"1.0\"?><info><version>1.0</version></info>")
+    push_chunk(mut out, 1u16, fh.view_of())
+
+    // Tag 2: StreamHeader (stream 1: float32 EEG 2ch @ 100Hz)
+    let sh1 = std.bytes.Bytes.with_capacity(256u64)
+    sh1.push_u32_le(1u32)
+    sh1.push_str("<?xml version=\"1.0\"?><info><name>SynthEEG</name><type>EEG</type><channel_count>2</channel_count><nominal_srate>100</nominal_srate><channel_format>float32</channel_format></info>")
+    push_chunk(mut out, 2u16, sh1.view_of())
+
+    // Tag 2: StreamHeader (stream 2: string Markers)
+    let sh2 = std.bytes.Bytes.with_capacity(256u64)
+    sh2.push_u32_le(2u32)
+    sh2.push_str("<?xml version=\"1.0\"?><info><name>SynthMarkers</name><type>Markers</type><channel_count>1</channel_count><nominal_srate>0</nominal_srate><channel_format>string</channel_format></info>")
+    push_chunk(mut out, 2u16, sh2.view_of())
+
+    // Tag 3: Samples for stream 1 (60 samples @ 100 Hz)
+    let sc1 = std.bytes.Bytes.with_capacity(1024u64)
+    sc1.push_u32_le(1u32)
+    sc1.push_byte(1u8)
+    sc1.push_byte(60u8)
+    for i in 0u64..60u64 {
+        let t = 100.0 + i.to_f64() * 0.01
+        sc1.push_byte(8u8)
+        sc1.push_u64_le(std.f64.to_bits(t))
+        let v0 = std.f64.sin(std.f64.TAU * 10.0 * (i.to_f64() * 0.01)).to_f32()
+        let v1 = std.f64.cos(std.f64.TAU * 6.0 * (i.to_f64() * 0.01)).to_f32()
+        sc1.push_u32_le(std.f32.to_bits(v0))
+        sc1.push_u32_le(std.f32.to_bits(v1))
+    }
+    push_chunk(mut out, 3u16, sc1.view_of())
+
+    // Tag 3: String sample for stream 2
+    let sc2 = std.bytes.Bytes.with_capacity(64u64)
+    sc2.push_u32_le(2u32)
+    sc2.push_byte(1u8)
+    sc2.push_byte(2u8)
+    sc2.push_byte(8u8)
+    sc2.push_u64_le(std.f64.to_bits(100.1))
+    sc2.push_byte(1u8)
+    sc2.push_byte(5u8)
+    sc2.push_str("START")
+    sc2.push_byte(8u8)
+    sc2.push_u64_le(std.f64.to_bits(100.5))
+    sc2.push_byte(1u8)
+    sc2.push_byte(3u8)
+    sc2.push_str("END")
+    push_chunk(mut out, 3u16, sc2.view_of())
+
+    // Tag 4: ClockOffset chunks (4 baseline + optional spike at t=100.3)
+    let times: Vec<f64> = [100.0, 100.2, 100.3, 100.4, 100.6]
+    let offs: Vec<f64> = [
+        -0.0120,
+        -0.0121,
+        if inject_spike { 0.4850 } else { -0.01215 },
+        -0.0122,
+        -0.0123,
+    ]
+    for i in 0u64..times.len() {
+        let co = std.bytes.Bytes.with_capacity(24u64)
+        co.push_u32_le(1u32)
+        co.push_u64_le(std.f64.to_bits(times[i]))
+        co.push_u64_le(std.f64.to_bits(offs[i]))
+        push_chunk(mut out, 4u16, co.view_of())
+    }
+
+    // Tag 5: Boundary (16-byte marker signature)
+    let bnd = Vec.filled(16u64, 171u8)
+    push_chunk(mut out, 5u16, bnd.view_of())
+
+    // Tag 6: StreamFooter
+    let sf = std.bytes.Bytes.with_capacity(128u64)
+    sf.push_u32_le(1u32)
+    sf.push_str("<?xml version=\"1.0\"?><info><first_timestamp>100.0</first_timestamp><last_timestamp>100.59</last_timestamp><sample_count>60</sample_count></info>")
+    push_chunk(mut out, 6u16, sf.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// JSON API (Zero Host Capabilities)
+// ============================================================================
+
+priv fn write_err(mut w: std.json.Writer, msg: str) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("module", "blood_xdf")
+    w.field_str("error", msg)
+    w.end_object()
+}
+
+/// Inspect either raw binary XDF bytes (starts with `"XDF:"`) or JSON
+/// `{ "xdf_b64": "..." }` / `{ "preset": "synth_lsl", "inject_spike": true }`.
+pub fn inspect_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.with_capacity(1536u64)
+    let raw_bytes: Vec<u8> = if input.len() >= 4u64 && input[0u64] == 88u8 && input[1u64] == 68u8 && input[2u64] == 70u8 && input[3u64] == 58u8 {
+        input.to_vec()
+    } else {
+        let val = std.json.Value.parse_bytes(input) catch {
+            std.json.Bad { .. } => {
+                write_err(mut w, "expected raw 'XDF:' binary bytes or JSON object")
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+        let preset = match val.get_view("preset") {
+            .Some(pv) => pv.as_str() ?? ""
+            .None => ""
+        }
+        if preset == "synth_lsl" {
+            let spike = match val.get_view("inject_spike") {
+                .Some(sv) => sv.as_bool() ?? true
+                .None => true
+            }
+            generate_synthetic_xdf(spike)
+        } else if val.get_view("xdf_b64") is .Some(bv) {
+            let b64 = bv.as_str() ?? ""
+            std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+                std.Malformed { .. } => {
+                    write_err(mut w, "invalid base64 in 'xdf_b64'")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+        } else {
+            write_err(mut w, "expected raw 'XDF:' bytes, 'xdf_b64', or preset='synth_lsl'")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+
+    let xdf = parse_xdf(raw_bytes.view_of()) catch {
+        e => {
+            write_err(mut w, std.text.show(e))
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("module", "blood_xdf")
+    w.field_str("version", xdf.version)
+    w.field_u64("totalChunks", xdf.total_chunks)
+    w.field_u64("boundaryChunks", xdf.boundary_chunks)
+    w.field_u64("clockOffsetChunks", xdf.clock_offset_chunks)
+    w.key("streams")
+    w.begin_array()
+    for i in 0u64..xdf.streams.len() {
+        let s = xdf.streams[i]
+        w.begin_object()
+        w.field_u64("streamId", s.stream_id.to_u64())
+        w.field_str("name", s.name)
+        w.field_str("type", s.stream_type)
+        w.field_u64("channelCount", s.channel_count)
+        w.field_f64("nominalSrate", s.nominal_srate)
+        w.field_str("format", s.format_name)
+        w.field_u64("sampleCount", s.sample_count)
+        w.field_u64("stringSamples", s.string_samples)
+        w.field_bool("hasFooter", s.has_footer)
+        w.field_u64("footerSampleCount", s.footer_sample_count)
+        w.field_u64("clockOutliersRemoved", s.outliers_removed)
+        w.field_bool("monotonicAfterSync", s.monotonic_after_sync)
+        w.field_f64("firstTimestamp", s.first_timestamp)
+        w.field_f64("lastTimestamp", s.last_timestamp)
+        w.key("previewCh0")
+        w.begin_array()
+        for k in 0u64..s.preview_ch0.len() { w.f64(s.preview_ch0[k]) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    out.push_bytes(w.view_of())
+}

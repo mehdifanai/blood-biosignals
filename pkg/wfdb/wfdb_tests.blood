@@ -1,0 +1,80 @@
+namespace blood_wfdb
+
+test "format 16, 212, and 61 round-trip exact samples" {
+    let samples: Vec<i16> = [-2048i16, -513i16, -1i16, 0i16, 1i16, 377i16, 2047i16]
+    let b212 = encode_format_212(samples.view_of())
+    let d212 = decode_format_212(b212.view_of(), samples.len())?
+    assert d212.len() == samples.len()
+    for i in 0u64..samples.len() {
+        assert d212[i] == samples[i]
+    }
+
+    let b16 = encode_format_16(samples.view_of())
+    let d16 = decode_format_16(b16.view_of(), samples.len())?
+    let b61 = encode_format_61(samples.view_of())
+    let d61 = decode_format_61(b61.view_of(), samples.len())?
+    for i in 0u64..samples.len() {
+        assert d16[i] == samples[i]
+        assert d61[i] == samples[i]
+    }
+}
+
+test "mit atr annotation decoder parses normal, skip, and aux records" {
+    // Word 1: code=1 ('N'), delta=100 -> b0=100, b1=(1<<2)|0=4
+    // Word 2: SKIP (code=59, delta=0) + 4B middle-endian 1024 (0x00000400 -> [0x00, 0x00, 0x00, 0x04])
+    // Word 3: code=5 ('V'), delta=200 -> b0=200, b1=(5<<2)|0=20
+    // Word 4: AUX (code=63, len=3) + "PVC\0"
+    // Word 5: EOF (0, 0)
+    let raw: Vec<u8> = [
+        100u8, 4u8,
+        0u8, 236u8, 0u8, 0u8, 0u8, 4u8,
+        200u8, 20u8,
+        3u8, 252u8, 80u8, 86u8, 67u8, 0u8,
+        0u8, 0u8,
+    ]
+    let anns = decode_annotations(raw.view_of())
+    assert anns.len() == 2u64
+    assert anns[0u64].sample == 100u64
+    assert anns[0u64].symbol == "N"
+    assert anns[1u64].sample == 1324u64
+    assert anns[1u64].symbol == "V"
+    assert anns[1u64].aux == "PVC"
+}
+
+test "synthetic ecg header parse, format 212 decode, qrs detection, and hrv" {
+    let (hea, dat, _) = generate_synthetic_ecg(250u64, 10u64, 72.0, 212u64)?
+    let hdr = parse_header(hea)?
+    assert hdr.num_signals == 1u64
+    assert hdr.signals[0u64].format == 212u64
+    let phys = decode_channel_physical(hdr, dat.view_of(), 0u64)?
+    let res = analyze_ecg(phys.view_of(), hdr.fs_hz)?
+    assert res.hrv.beat_count >= 10u64 && res.hrv.beat_count <= 14u64
+    assert res.hrv.mean_hr_bpm > 62.0 && res.hrv.mean_hr_bpm < 82.0
+    assert res.hrv.sdnn_ms >= 0.0
+    assert res.hrv.rmssd_ms >= 0.0
+}
+
+test "verify_property_format_212_bit_packing_round_trip" {
+    verify.property(seed: 20260601u64, trials: 150u64) { mut t =>
+        let len = 1u64 + t.pick(64u64)
+        let samples: Vec<i16> = []
+        for _i in 0u64..len {
+            let v = t.pick(4096u64).to_i32() - 2048i32
+            samples.push(v.to_i16())
+        }
+        let packed = encode_format_212(samples.view_of())
+        let unpacked = decode_format_212(packed.view_of(), len)?
+        assert unpacked.len() == len
+        for i in 0u64..len {
+            assert unpacked[i] == samples[i]
+        }
+        true
+    }
+}
+
+test "huge header num_samples fails closed without overflow trap" {
+    let hdr = parse_header("huge 1 250 18446744073709551615\nhuge.dat 212 400/mV\n")?
+    let raw: Vec<u8> = [0u8, 0u8, 0u8]
+    let res = try decode_channel_physical(hdr, raw.view_of(), 0u64)
+    assert res is .Err(.TruncatedData { .. })
+}

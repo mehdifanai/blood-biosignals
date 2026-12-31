@@ -1,0 +1,90 @@
+namespace blood_bids
+
+test "valid synthetic eeg bids dataset passes with sidecar inheritance" {
+    let files: Map<str, str> = Map.new()
+    files.insert("dataset_description.json", "{\"Name\":\"Synthetic Tremor EEG\",\"BIDSVersion\":\"1.9.0\",\"DatasetType\":\"raw\"}")
+    files.insert("participants.tsv", "participant_id\tage_group\nsub-01\t60-69\n")
+    files.insert("task-rest_eeg.json", "{\"TaskName\":\"rest\",\"SamplingFrequency\":256,\"PowerLineFrequency\":60}")
+    files.insert("sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg.json", "{\"SamplingFrequency\":512,\"EEGReference\":\"Cz\"}")
+    files.insert("sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg.edf", "")
+    files.insert("sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_events.tsv", "onset\tduration\ttrial_type\n0.0\t2.5\trest\n")
+    files.insert("sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_channels.tsv", "name\ttype\tunits\nC3\tEEG\tuV\nCz\tEEG\tuV\n")
+    files.insert("sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_electrodes.tsv", "name\tx\ty\tz\nC3\t-0.05\t0.0\t0.07\nCz\t0.0\t0.0\t0.09\n")
+
+    let report = provide { MemFsTree(files) } {
+        validate_dataset()
+    }
+    assert report.valid
+    assert report.error_count == 0u64
+    assert report.subjects.len() == 1u64
+    assert report.modalities.contains("eeg")
+    // Verify SamplingFrequency was overridden from 256 -> 512 while TaskName was inherited!
+    let saw_sf = false
+    let saw_task = false
+    for i in 0u64..report.inherited_fields.len() {
+        let f = report.inherited_fields[i]
+        if f.key == "SamplingFrequency" {
+            assert f.value_json == "512"
+            saw_sf = true
+        }
+        if f.key == "TaskName" {
+            assert f.source_path == "task-rest_eeg.json"
+            saw_task = true
+        }
+    }
+    assert saw_sf && saw_task
+}
+
+test "catches invalid entity order, missing participants, and broken events tsv" {
+    let files: Map<str, str> = Map.new()
+    files.insert("dataset_description.json", "{\"Name\":\"Bad\",\"BIDSVersion\":\"1.9.0\",\"DatasetType\":\"raw\"}")
+    files.insert("participants.tsv", "participant_id\nsub-99\n")
+    files.insert("sub-01/ses-01/func/sub-01_task-motor_ses-01_bold.nii.gz", "")
+    files.insert("sub-01/ses-01/func/sub-01_ses-01_task-motor_events.tsv", "onset\ttrial_type\n1.0\tgo\n")
+
+    let report = provide { MemFsTree(files) } {
+        validate_dataset()
+    }
+    assert !report.valid
+    assert report.error_count >= 3u64
+    let saw_order = false
+    let saw_subj = false
+    let saw_ev = false
+    for i in 0u64..report.issues.len() {
+        let c = report.issues[i].code
+        if c == "ENTITY_ORDER_INVALID" { saw_order = true }
+        if c == "SUBJECT_NOT_IN_PARTICIPANTS" { saw_subj = true }
+        if c == "EVENTS_MISSING_COLUMNS" { saw_ev = true }
+    }
+    assert saw_order && saw_subj && saw_ev
+}
+
+test "verify_property_canonical_entity_ranks_are_strictly_increasing" {
+    let canonical: Vec<str> = [
+        "sub", "ses", "task", "acq", "ce", "rec", "dir", "run", "echo", "part", "desc",
+    ]
+    verify.property(seed: 20260501u64, trials: 100u64) { mut t =>
+        let i = t.pick(canonical.len() - 1u64)
+        let j = i + 1u64 + t.pick(canonical.len() - i - 1u64)
+        let fname = "${canonical[i]}-01_${canonical[j]}-02_T1w.nii.gz"
+        let p = parse_bids_filename(fname)
+        assert p.entities.len() == 2u64
+        assert p.entities[0u64].order_rank < p.entities[1u64].order_rank
+        assert p.suffix == "T1w"
+        assert p.extension == ".nii.gz"
+        true
+    }
+}
+
+test "rejects json null sidecars, nan/negative event duration, and bad electrode coords" {
+    let files: Map<str, str> = Map.new()
+    files.insert("dataset_description.json", "null")
+    files.insert("task-rest_eeg.json", "null")
+    files.insert("sub-01/eeg/sub-01_task-rest_events.tsv", "onset\tduration\n0.0\tNaN\n1.0\t-2.0\n")
+    files.insert("sub-01/eeg/sub-01_task-rest_electrodes.tsv", "name\tx\ty\tz\nC3\tinf\t0\t0\n")
+    let report = provide { MemFsTree(files) } {
+        validate_dataset()
+    }
+    assert !report.valid
+    assert report.error_count >= 5u64
+}

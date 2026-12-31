@@ -1,0 +1,79 @@
+namespace blood_xdf
+
+test "parse synthetic xdf with float32 eeg, string markers, boundary, and clock spike despiking" {
+    let raw = generate_synthetic_xdf(true)
+    let xdf = parse_xdf(raw.view_of())?
+    assert xdf.version == "1.0"
+    assert xdf.boundary_chunks == 1u64
+    assert xdf.clock_offset_chunks == 5u64
+    assert xdf.streams.len() == 2u64
+    assert xdf.streams[0u64].name == "SynthEEG"
+    assert xdf.streams[0u64].sample_count == 60u64
+    assert xdf.streams[0u64].outliers_removed == 1u64
+    assert xdf.streams[0u64].monotonic_after_sync
+    assert xdf.streams[0u64].has_footer
+    assert xdf.streams[0u64].footer_sample_count == 60u64
+    assert xdf.streams[1u64].format_name == "string"
+    assert xdf.streams[1u64].string_samples == 2u64
+}
+
+test "bad magic fails closed" {
+    let bad: Vec<u8> = [65u8, 66u8, 67u8, 68u8]
+    let res = try parse_xdf(bad.view_of())
+    assert res is .Err(.BadMagic)
+}
+
+test "verify_property_despiked_timestamps_remain_monotonic" {
+    verify.property(seed: 20260701u64, trials: 100u64) { mut t =>
+        let n = 10u64 + t.pick(40u64)
+        let raw_ts: Vec<f64> = []
+        let cur: f64 = 50.0
+        for _i in 0u64..n {
+            cur = cur + 0.01f64 + (t.pick(5u64).to_f64() * 0.002f64)
+            raw_ts.push(cur)
+        }
+        let offsets: Vec<ClockOffsetSample> = []
+        for i in 0u64..6u64 {
+            let ct = 50.0 + i.to_f64() * 0.1
+            let off = if i == 3u64 {
+                // Inject massive positive or negative clock glitch
+                if t.pick(2u64) == 0u64 { 0.75 } else { -0.75 }
+            } else {
+                -0.02 + (t.pick(10u64).to_f64() * 0.0001)
+            }
+            offsets.push(ClockOffsetSample { stream_id: 1u32, collection_time: ct, offset_value: off })
+        }
+        let (synced, dropped, mono) = despike_and_sync_timestamps(raw_ts.view_of(), offsets.view_of())
+        assert synced.len() == raw_ts.len()
+        assert dropped == 1u64
+        assert mono
+        for i in 1u64..synced.len() {
+            assert synced[i] >= synced[i - 1u64]
+        }
+        true
+    }
+}
+
+test "malicious varlen u64 max and cross-chunk reads fail closed" {
+    let evil_len: Vec<u8> = [
+        88u8, 68u8, 70u8, 58u8,
+        8u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        1u8, 0u8,
+    ]
+    assert (try parse_xdf(evil_len.view_of())) is .Err(.TruncatedChunk { .. })
+
+    let evil_tag2: Vec<u8> = [
+        88u8, 68u8, 70u8, 58u8,
+        1u8, 4u8, 2u8, 0u8, 1u8, 0u8,
+        1u8, 2u8, 5u8, 0u8,
+    ]
+    assert (try parse_xdf(evil_tag2.view_of())) is .Err(.TruncatedChunk { .. })
+
+    let evil_tag4: Vec<u8> = [
+        88u8, 68u8, 70u8, 58u8,
+        1u8, 6u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert (try parse_xdf(evil_tag4.view_of())) is .Err(.TruncatedChunk { .. })
+}

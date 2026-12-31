@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and Ideas
+    url: https://github.com/mehdifanai/blood-biosignals/discussions
+    about: Ask usage questions, share synthetic benchmarks, or propose package features.
+  - name: Security Vulnerability or Disclosure Leak
+    url: https://github.com/mehdifanai/blood-biosignals/blob/main/SECURITY.md
+    about: Report parser, WASM boundary, or SDC disclosure-leak bugs privately via SECURITY.md.

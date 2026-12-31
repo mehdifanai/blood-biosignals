@@ -1,0 +1,14 @@
+Package {
+    name: "blood_biosignals_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["sdc_suppress", "biostat_compute", "bids_validate", "wfdb_analyze", "xdf_inspect", "c3d_analyze"] }
+    deps: [
+        Dep { name: "blood_sdc", source: .Path { path: "../pkg/sdc" }, caps: [] }
+        Dep { name: "blood_biostat", source: .Path { path: "../pkg/biostat" }, caps: [] }
+        Dep { name: "blood_bids", source: .Path { path: "../pkg/bids" }, caps: [] }
+        Dep { name: "blood_wfdb", source: .Path { path: "../pkg/wfdb" }, caps: [] }
+        Dep { name: "blood_xdf", source: .Path { path: "../pkg/xdf" }, caps: [] }
+        Dep { name: "blood_c3d", source: .Path { path: "../pkg/c3d" }, caps: [] }
+    ]
+}

@@ -1,0 +1,150 @@
+namespace blood_biostat
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "fisher exact matches textbook lady tasting tea" {
+    let res = fisher_exact(Table2x2 { a: 3u64, b: 1u64, c: 1u64, d: 3u64 })?
+    // One-sided P(X >= 3) = (16 + 1) / 70 = 17/70 = 0.242857142857
+    assert approx_eq(res.p_greater, 17.0 / 70.0, 1.0e-9)
+    // Two-sided symmetric table = 34/70 = 0.485714285714
+    assert approx_eq(res.p_two_sided, 34.0 / 70.0, 1.0e-9)
+    assert approx_eq(res.odds_ratio, 9.0, 1.0e-9)
+    assert !res.haldane_corrected
+}
+
+test "cmh stratified odds ratio and rbg ci" {
+    let strata: Vec<Table2x2> = [
+        Table2x2 { a: 10u64, b: 12u64, c: 4u64, d: 18u64 },
+        Table2x2 { a: 15u64, b: 8u64, c: 6u64, d: 16u64 },
+    ]
+    let res = cmh_stratified(strata.view_of(), 0.05)?
+    assert res.strata_count == 2u64
+    assert res.odds_ratio > 2.5 && res.odds_ratio < 5.5
+    assert res.ci_lower < res.odds_ratio && res.odds_ratio < res.ci_upper
+    assert res.p_value > 0.0 && res.p_value < 0.05
+}
+
+test "wilson and clopper-pearson binomial ci bounds" {
+    let b = binomial_ci(8u64, 20u64, 0.05)?
+    assert approx_eq(b.proportion, 0.4, 1.0e-12)
+    assert b.clopper_pearson_lower < b.wilson_lower
+    assert b.wilson_upper < b.clopper_pearson_upper
+    // Exact boundary cases k=0 and k=n
+    let b0 = binomial_ci(0u64, 10u64, 0.05)?
+    assert approx_eq(b0.clopper_pearson_lower, 0.0, 1.0e-12)
+    assert approx_eq(b0.clopper_pearson_upper, 1.0 - std.f64.pow(0.025, 0.1), 1.0e-9)
+    let bn = binomial_ci(10u64, 10u64, 0.05)?
+    assert approx_eq(bn.clopper_pearson_upper, 1.0, 1.0e-12)
+    assert approx_eq(bn.clopper_pearson_lower, std.f64.pow(0.025, 0.1), 1.0e-9)
+}
+
+test "kaplan-meier and log-rank test" {
+    let g0: Vec<SurvObs> = [
+        SurvObs { time: 2.0, event: true },
+        SurvObs { time: 4.0, event: true },
+        SurvObs { time: 6.0, event: false },
+        SurvObs { time: 8.0, event: true },
+        SurvObs { time: 10.0, event: true },
+    ]
+    let g1: Vec<SurvObs> = [
+        SurvObs { time: 1.0, event: true },
+        SurvObs { time: 2.0, event: true },
+        SurvObs { time: 3.0, event: true },
+        SurvObs { time: 4.0, event: true },
+        SurvObs { time: 5.0, event: false },
+    ]
+    let km = kaplan_meier(g0.view_of())?
+    assert km.total_n == 5u64
+    assert km.total_events == 4u64
+    assert km.has_median
+    assert approx_eq(km.median_survival, 8.0, 1.0e-9)
+    let lr = log_rank_test(g0.view_of(), g1.view_of())?
+    assert approx_eq(lr.observed_0 + lr.observed_1, lr.expected_0 + lr.expected_1, 1.0e-9)
+    assert lr.chi2 > 0.0
+    assert lr.p_value > 0.0 && lr.p_value <= 1.0
+}
+
+test "meta-analysis dl and reml produce positive tau2 on heterogeneous studies" {
+    let studies: Vec<StudyEffect> = [
+        StudyEffect { yi: 0.10, vi: 0.04 },
+        StudyEffect { yi: 0.85, vi: 0.05 },
+        StudyEffect { yi: 0.45, vi: 0.03 },
+        StudyEffect { yi: 1.20, vi: 0.06 },
+    ]
+    let m = meta_analysis(studies.view_of())?
+    assert m.k == 4u64
+    assert m.i2_pct > 50.0
+    assert m.dl_tau2 > 0.0
+    assert m.reml_tau2 > 0.0
+    assert m.dl_se > m.fixed_se
+    assert m.reml_se > m.fixed_se
+}
+
+test "e-value symmetry and null crossing" {
+    let e_hi = e_value(2.0, true, 1.5)?
+    assert approx_eq(e_hi.e_value_point, 2.0 + std.f64.sqrt(2.0), 1.0e-9)
+    assert approx_eq(e_hi.e_value_ci, 1.5 + std.f64.sqrt(0.75), 1.0e-9)
+    let e_lo = e_value(0.5, true, 0.6666666666666666)?
+    assert approx_eq(e_lo.e_value_point, e_hi.e_value_point, 1.0e-8)
+    let e_null = e_value(1.4, true, 0.9)?
+    assert approx_eq(e_null.e_value_ci, 1.0, 1.0e-12)
+}
+
+test "verify_property_fisher_symmetry_and_wilson_monotonicity" {
+    verify.property(seed: 20260401u64, trials: 100u64) { mut t =>
+        let a = t.pick(25u64)
+        let b = t.pick(25u64)
+        let c = t.pick(25u64)
+        let d = t.pick(25u64)
+        if a + b + c + d > 0u64 {
+            let f1 = fisher_exact(Table2x2 { a: a, b: b, c: c, d: d })?
+            let f2 = fisher_exact(Table2x2 { a: b, b: a, c: d, d: c })?
+            assert approx_eq(f1.p_two_sided, f2.p_two_sided, 1.0e-9)
+            assert f1.p_two_sided >= 0.0 && f1.p_two_sided <= 1.0 + 1.0e-12
+            assert f1.p_less >= 0.0 && f1.p_greater >= 0.0
+        }
+        let n = 5u64 + t.pick(40u64)
+        let k = t.pick(n)
+        let ci = binomial_ci(k, n, 0.05)?
+        assert ci.wilson_lower >= 0.0 && ci.wilson_lower <= ci.wilson_upper && ci.wilson_upper <= 1.0
+        assert ci.clopper_pearson_lower >= 0.0 && ci.clopper_pearson_lower <= ci.clopper_pearson_upper && ci.clopper_pearson_upper <= 1.0
+        true
+    }
+}
+
+test "verify_property_evalue_monotonicity_and_bounds" {
+    verify.property(seed: 20260402u64, trials: 100u64) { mut t =>
+        let r1 = 1.0 + (t.pick(50u64).to_f64() / 10.0)
+        let r2 = r1 + 0.1 + (t.pick(30u64).to_f64() / 10.0)
+        let e1 = e_value(r1, false, 1.0)?
+        let e2 = e_value(r2, false, 1.0)?
+        assert e1.e_value_point >= 1.0
+        assert e2.e_value_point >= e1.e_value_point
+        true
+    }
+}
+
+test "meta-analysis large-scale heterogeneity is not capped at 1000 and bad json fails" {
+    let studies: Vec<StudyEffect> = [
+        StudyEffect { yi: 0.0, vi: 1.0 },
+        StudyEffect { yi: 100.0, vi: 1.0 },
+    ]
+    let m = meta_analysis(studies.view_of())?
+    assert approx_eq(m.dl_tau2, 4999.0, 1.0e-6)
+    assert m.reml_tau2 > 1500.0
+
+    let hom: Vec<StudyEffect> = [
+        StudyEffect { yi: 0.5, vi: 0.1 },
+        StudyEffect { yi: 0.5, vi: 0.2 },
+    ]
+    let mh = meta_analysis(hom.view_of())?
+    assert approx_eq(mh.i2_pct, 0.0, 1.0e-12)
+    assert approx_eq(mh.dl_tau2, 0.0, 1.0e-12)
+    assert approx_eq(mh.reml_tau2, 0.0, 1.0e-12)
+
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    compute_json_bytes_into(std.bytes.of_str("{\"op\":\"binomial\",\"k\":\"oops\",\"n\":10}").view_of(), mut out)
+    assert out.to_str()?.contains("\"ok\":false")
+}

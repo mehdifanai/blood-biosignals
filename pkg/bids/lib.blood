@@ -1,0 +1,961 @@
+namespace blood_bids
+
+pub const VERSION: str = "0.1.0"
+
+/// Typed error taxonomy for BIDS virtual filesystem reads and parsing.
+@derive(Show, Eq)
+pub enum BidsError {
+    FileNotFound { path: str },
+    InvalidJson { detail: str },
+}
+
+/// Compile-time algebraic effect abstracting a BIDS directory tree with zero host capabilities.
+pub service FsTreeCap {
+    fn list_files() -> Vec<str>
+    fn read_text(path: str) -> str fails { BidsError }
+}
+
+/// Pure in-memory `FsTreeCap` layer backed by a `Map<str, str>` (zero host I/O).
+pub layer MemFsTree(files: Map<str, str>): FsTreeCap {
+    fn list_files() -> Vec<str> {
+        let out: Vec<str> = []
+        let keys = files.keys_view()
+        for i in 0u64..keys.len() {
+            out.push(keys[i].clone())
+        }
+        out.sort()
+        out
+    }
+    fn read_text(path: str) -> str fails { BidsError } {
+        if files.get_view(path) is .Some(txt) {
+            txt.to_owned()
+        } else {
+            fail .FileNotFound { path: path.clone() }
+        }
+    }
+}
+
+/// Diagnostic severity matching BIDS validator conventions.
+@derive(Copy, Show, Eq)
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// Single BIDS validation issue.
+@derive(Show, Eq)
+pub struct BidsIssue {
+    pub severity: Severity,
+    pub code: str,
+    pub path: str,
+    pub message: str,
+}
+
+/// Parsed BIDS filename entity key-value pair (`key-value`).
+@derive(Show, Eq)
+pub struct BidsEntity {
+    pub key: str,
+    pub value: str,
+    pub order_rank: u64,
+}
+
+/// Parsed BIDS filename components.
+@derive(Show, Eq)
+pub struct ParsedBidsName {
+    pub entities: Vec<BidsEntity>,
+    pub suffix: str,
+    pub extension: str,
+}
+
+/// Resolved sidecar metadata entry with provenance source path.
+@derive(Show, Eq)
+pub struct InheritedField {
+    pub key: str,
+    pub value_json: str,
+    pub source_path: str,
+}
+
+/// Complete BIDS dataset validation report.
+@derive(Show)
+pub struct BidsReport {
+    pub valid: bool,
+    pub file_count: u64,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub subjects: Vec<str>,
+    pub modalities: Vec<str>,
+    pub issues: Vec<BidsIssue>,
+    pub sample_sidecar_target: str,
+    pub inherited_fields: Vec<InheritedField>,
+}
+
+// ============================================================================
+// Entity Grammar & Ordering
+// ============================================================================
+
+/// Return canonical BIDS entity rank (lower = earlier in filename), or 999 if unknown.
+pub fn entity_rank(key: str) -> u64 {
+    match key {
+        "sub" => 10u64
+        "ses" => 20u64
+        "sample" => 25u64
+        "task" => 30u64
+        "tracksys" => 35u64
+        "acq" => 40u64
+        "ce" => 50u64
+        "trc" => 55u64
+        "rec" => 60u64
+        "dir" => 70u64
+        "run" => 80u64
+        "mod" => 85u64
+        "echo" => 90u64
+        "flip" => 95u64
+        "inv" => 100u64
+        "mt" => 105u64
+        "part" => 110u64
+        "proc" => 115u64
+        "hemi" => 120u64
+        "space" => 130u64
+        "split" => 135u64
+        "recording" => 140u64
+        "chunk" => 145u64
+        "seg" => 150u64
+        "res" => 160u64
+        "den" => 165u64
+        "label" => 170u64
+        "desc" => 180u64
+        _ => 999u64,
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_all_alnum(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if !is_ascii_alnum(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn basename_of(path: str) -> str {
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found { path[last_slash + 1u64..path.len()].clone() } else { path.clone() }
+}
+
+priv fn split_ext(fname: str) -> (str, str) {
+    // Handle compound .nii.gz explicitly.
+    if fname.ends_with(".nii.gz") {
+        let stem = fname[0u64..fname.len() - 7u64].clone()
+        return (stem, ".nii.gz")
+    }
+    let dot = 0u64
+    let found = false
+    for i in 0u64..fname.len() {
+        if fname.byte(i) == 46u8 {
+            dot = i
+            found = true
+        }
+    }
+    if found && dot > 0u64 {
+        (fname[0u64..dot].clone(), fname[dot..fname.len()].clone())
+    } else {
+        (fname.clone(), "")
+    }
+}
+
+/// Parse a BIDS filename into ordered entity key-value pairs, suffix, and extension.
+pub fn parse_bids_filename(path: str) -> ParsedBidsName {
+    let fname = basename_of(path)
+    let (stem, ext) = split_ext(fname)
+    let parts = stem.split("_")
+    let entities: Vec<BidsEntity> = []
+    let suffix = ""
+    if parts.is_empty() {
+        return ParsedBidsName { entities: entities, suffix: "", extension: ext }
+    }
+    let last_idx = parts.len() - 1u64
+    suffix = parts[last_idx].clone()
+    for i in 0u64..last_idx {
+        let tok = parts[i]
+        let dash = tok.find("-") catch {
+            NotFound { .. } => {
+                entities.push(BidsEntity { key: tok.clone(), value: "", order_rank: 999u64 })
+                continue
+            }
+        }
+        let k = tok[0u64..dash].clone()
+        let v = tok[dash + 1u64..tok.len()].clone()
+        entities.push(BidsEntity { key: k.clone(), value: v, order_rank: entity_rank(k) })
+    }
+    ParsedBidsName { entities: entities, suffix: suffix, extension: ext }
+}
+
+priv fn get_entity(parsed: ParsedBidsName, key: str) -> Option<str> {
+    for i in 0u64..parsed.entities.len() {
+        if parsed.entities[i].key == key {
+            return .Some(parsed.entities[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_known_modality_dir(seg: str) -> bool {
+    match seg {
+        "anat" | "func" | "dwi" | "fmap" | "eeg" | "ieeg" | "meg" | "motion" | "beh" => true
+        _ => false,
+    }
+}
+
+priv fn is_known_suffix(suffix: str) -> bool {
+    match suffix {
+        "T1w" | "T2w" | "FLAIR" | "T1map" | "bold" | "sbref" | "dwi" | "bvec" | "bval"
+        | "epi" | "phasediff" | "magnitude1" | "magnitude2" | "eeg" | "ieeg" | "meg"
+        | "motion" | "events" | "channels" | "electrodes" | "coordsystem" | "scans"
+        | "physio" | "stim" | "sessions" | "markers" => true
+        _ => false,
+    }
+}
+
+priv fn push_unique(mut xs: Vec<str>, val: str) {
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn push_issue(mut issues: Vec<BidsIssue>, sev: Severity, code: str, path: str, msg: str) {
+    issues.push(BidsIssue { severity: sev, code: code.clone(), path: path.clone(), message: msg.clone() })
+}
+
+priv fn norm_path(p: str) -> str {
+    let s = p.replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1u64..s.len()].clone()
+    }
+    s
+}
+
+priv fn path_depth(p: str) -> u64 {
+    let d = 0u64
+    for i in 0u64..p.len() {
+        if p.byte(i) == 47u8 {
+            d = d + 1u64
+        }
+    }
+    d
+}
+
+priv fn dir_of(p: str) -> str {
+    let last_slash = 0u64
+    let found = false
+    for i in 0u64..p.len() {
+        if p.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found { p[0u64..last_slash].clone() } else { "" }
+}
+
+priv fn is_ancestor_dir(ancestor: str, target_dir: str) -> bool {
+    if ancestor.is_empty() {
+        return true
+    }
+    if ancestor == target_dir {
+        return true
+    }
+    let prefix = ancestor.clone()
+    prefix.push("/")
+    target_dir.starts_with(prefix)
+}
+
+/// Resolve BIDS hierarchical JSON sidecar inheritance for a target data file path.
+/// Follows the BIDS Inheritance Principle: shallower directory JSON files whose entities
+/// are a subset of the target file's entities and share the same suffix apply first,
+/// and deeper/more specific files override matching keys.
+pub fn resolve_sidecar_inheritance(target_path_in: str, all_files: [str]) -> Vec<InheritedField> needs { FsTreeCap } {
+    let target_path = norm_path(target_path_in)
+    let target_dir = dir_of(target_path)
+    let target_parsed = parse_bids_filename(target_path)
+    if target_parsed.suffix.is_empty() {
+        return []
+    }
+
+    // Collect matching JSON sidecars with (depth, entity_count, path).
+    let matched_paths: Vec<str> = []
+    let matched_depths: Vec<u64> = []
+    let matched_ents: Vec<u64> = []
+
+    for i in 0u64..all_files.len() {
+        let p = norm_path(all_files[i])
+        if !p.ends_with(".json") || p == "dataset_description.json" {
+            continue
+        }
+        let sdir = dir_of(p)
+        if !is_ancestor_dir(sdir, target_dir) {
+            continue
+        }
+        let sp = parse_bids_filename(p)
+        if sp.suffix != target_parsed.suffix {
+            continue
+        }
+        // Every entity in the sidecar must match an entity in the target file.
+        let subset = for j in 0u64..sp.entities.len() {
+            let se = sp.entities[j]
+            match get_entity(target_parsed, se.key) {
+                .Some(tv) => {
+                    if tv != se.value {
+                        break false
+                    }
+                }
+                .None => {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if subset {
+            matched_paths.push(p.clone())
+            matched_depths.push(path_depth(p))
+            matched_ents.push(sp.entities.len())
+        }
+    }
+
+    // Insertion sort ascending by (depth, entity_count, path) so deeper overrides shallower.
+    let n = matched_paths.len()
+    for i in 1u64..n {
+        let kp = matched_paths[i].clone()
+        let kd = matched_depths[i]
+        let ke = matched_ents[i]
+        let j = i
+        while j > 0u64 {
+            let prev_d = matched_depths[j - 1u64]
+            let prev_e = matched_ents[j - 1u64]
+            let prev_p = matched_paths[j - 1u64]
+            let gt = prev_d > kd || (prev_d == kd && prev_e > ke) || (prev_d == kd && prev_e == ke && prev_p > kp)
+            if !gt {
+                break
+            }
+            matched_paths[j] = prev_p.clone()
+            matched_depths[j] = prev_d
+            matched_ents[j] = prev_e
+            j = j - 1u64
+        }
+        matched_paths[j] = kp
+        matched_depths[j] = kd
+        matched_ents[j] = ke
+    }
+
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    let srcs: Vec<str> = []
+    for i in 0u64..matched_paths.len() {
+        let sp = matched_paths[i]
+        let txt = FsTreeCap.read_text(sp) catch {
+            BidsError.FileNotFound { .. } => continue
+            BidsError.InvalidJson { .. } => continue
+        }
+        let jv = std.json.Value.parse(txt) catch {
+            std.json.Bad { .. } => continue
+        }
+        if jv is .Object { keys: jk, values: jvals } {
+            for idx in 0u64..jk.len() {
+                let kname = jk[idx].clone()
+                let vstr = std.json.Value.encode(jvals[idx])
+                let found_idx = 0u64
+                let exists = for ex in 0u64..keys.len() {
+                    if keys[ex] == kname {
+                        found_idx = ex
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if exists {
+                    vals[found_idx] = vstr
+                    srcs[found_idx] = sp.clone()
+                } else {
+                    keys.push(kname)
+                    vals.push(vstr)
+                    srcs.push(sp.clone())
+                }
+            }
+        }
+    }
+
+    let out: Vec<InheritedField> = []
+    for i in 0u64..keys.len() {
+        out.push(InheritedField {
+            key: keys[i].clone(),
+            value_json: vals[i].clone(),
+            source_path: srcs[i].clone(),
+        })
+    }
+    out
+}
+
+priv fn split_tsv_header(txt: str) -> Vec<str> {
+    let lines = txt.lines()
+    if lines.is_empty() {
+        return []
+    }
+    lines[0u64].trim().split("\t")
+}
+
+priv fn find_col(cols: [str], name: str) -> Option<u64> {
+    for i in 0u64..cols.len() {
+        if cols[i].trim() == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_tsv_num_or_na(s: str, non_negative: bool) -> bool {
+    let t = s.trim()
+    if t == "n/a" || t == "NA" || t.is_empty() {
+        return true
+    }
+    let v = std.num.parse_f64(t) catch {
+        std.Malformed { .. } => return false
+    }
+    if !std.f64.is_finite(v) {
+        return false
+    }
+    if non_negative && v < 0.0 {
+        return false
+    }
+    true
+}
+
+/// Validate an entire BIDS dataset exposed through `FsTreeCap`.
+pub fn validate_dataset() -> BidsReport needs { FsTreeCap } {
+    let raw_files = FsTreeCap.list_files()
+    let files: Vec<str> = []
+    for i in 0u64..raw_files.len() {
+        files.push(norm_path(raw_files[i]))
+    }
+
+    let issues: Vec<BidsIssue> = []
+    let subjects: Vec<str> = []
+    let modalities: Vec<str> = []
+    let participants_ids: Vec<str> = []
+    let has_participants_tsv = false
+    let has_desc = false
+    let sample_target = ""
+
+    // Track per-directory channel & electrode names for cross-file integrity.
+    let chan_dirs: Vec<str> = []
+    let chan_names_by_dir: Vec<Vec<str>> = []
+    let elec_dirs: Vec<str> = []
+    let elec_names_by_dir: Vec<Vec<str>> = []
+
+    // 1. Validate dataset_description.json
+    if files.contains("dataset_description.json") {
+        has_desc = true
+        let desc_txt = FsTreeCap.read_text("dataset_description.json") catch {
+            BidsError.FileNotFound { .. } => {
+                push_issue(mut issues, .Error, "IO_READ_FAILED", "dataset_description.json", "unable to read dataset_description.json")
+                ""
+            }
+            BidsError.InvalidJson { detail } => {
+                push_issue(mut issues, .Error, "JSON_INVALID", "dataset_description.json", detail)
+                ""
+            }
+        }
+        let desc_parsed = true
+        let jv = std.json.Value.parse(desc_txt) catch {
+            std.json.Bad { .. } => {
+                desc_parsed = false
+                push_issue(mut issues, .Error, "JSON_INVALID", "dataset_description.json", "dataset_description.json is not valid JSON")
+                std.json.Value.Null
+            }
+        }
+        if jv.is_object() {
+            if jv.get_view("Name") is .Some(nv) {
+                let name_s = nv.as_str() ?? ""
+                if name_s.trim().is_empty() {
+                    push_issue(mut issues, .Error, "MISSING_DATASET_NAME", "dataset_description.json", "'Name' must be a non-empty string")
+                }
+            } else {
+                push_issue(mut issues, .Error, "MISSING_DATASET_NAME", "dataset_description.json", "missing required field 'Name'")
+            }
+            if jv.get_view("BIDSVersion") is .Some(bv) {
+                let bver = bv.as_str() ?? ""
+                if bver.trim().is_empty() {
+                    push_issue(mut issues, .Error, "MISSING_BIDS_VERSION", "dataset_description.json", "'BIDSVersion' must be a non-empty string")
+                }
+            } else {
+                push_issue(mut issues, .Error, "MISSING_BIDS_VERSION", "dataset_description.json", "missing required field 'BIDSVersion'")
+            }
+            if jv.get_view("DatasetType") is .Some(dv) {
+                let dt = dv.as_str() ?? ""
+                if dt != "raw" && dt != "derivative" {
+                    push_issue(mut issues, .Error, "INVALID_DATASET_TYPE", "dataset_description.json", "'DatasetType' must be 'raw' or 'derivative'")
+                }
+            } else {
+                push_issue(mut issues, .Warning, "MISSING_DATASET_TYPE", "dataset_description.json", "recommended field 'DatasetType' ('raw' or 'derivative') is omitted")
+            }
+        } else if desc_parsed {
+            push_issue(mut issues, .Error, "JSON_INVALID", "dataset_description.json", "root value must be a JSON object")
+        }
+    } else {
+        push_issue(mut issues, .Error, "MISSING_DATASET_DESCRIPTION", "dataset_description.json", "missing required root file dataset_description.json")
+    }
+    let _ = has_desc
+
+    // 2. Validate participants.tsv if present
+    if files.contains("participants.tsv") {
+        has_participants_tsv = true
+        let ptxt = FsTreeCap.read_text("participants.tsv") catch {
+            BidsError.FileNotFound { .. } => {
+                push_issue(mut issues, .Error, "IO_READ_FAILED", "participants.tsv", "unable to read participants.tsv")
+                ""
+            }
+            BidsError.InvalidJson { detail } => {
+                push_issue(mut issues, .Error, "JSON_INVALID", "participants.tsv", detail)
+                ""
+            }
+        }
+        let lines = ptxt.lines()
+        if lines.is_empty() {
+            push_issue(mut issues, .Error, "TSV_EMPTY", "participants.tsv", "participants.tsv is empty")
+        } else {
+            let hdr = lines[0u64].trim().split("\t")
+            match find_col(hdr.view_of(), "participant_id") {
+                .Some(pid_col) => {
+                    for li in 1u64..lines.len() {
+                        let line = lines[li].trim()
+                        if line.is_empty() { continue }
+                        let row = line.split("\t")
+                        if pid_col >= row.len() {
+                            push_issue(mut issues, .Error, "TSV_COLUMN_MISMATCH", "participants.tsv", "row has fewer columns than header")
+                            continue
+                        }
+                        let pid = row[pid_col].trim()
+                        if !pid.starts_with("sub-") {
+                            push_issue(mut issues, .Error, "INVALID_PARTICIPANT_ID", "participants.tsv", "participant_id must start with 'sub-'")
+                        } else if participants_ids.contains(pid) {
+                            push_issue(mut issues, .Error, "DUPLICATE_PARTICIPANT_ID", "participants.tsv", "duplicate participant_id: $pid")
+                        } else {
+                            participants_ids.push(pid)
+                        }
+                    }
+                }
+                .None => push_issue(mut issues, .Error, "MISSING_PARTICIPANT_COL", "participants.tsv", "missing required column 'participant_id'"),
+            }
+        }
+    }
+
+    // 3. Walk every file and validate path hierarchy, entity grammar/ordering, and TSV schemas.
+    for i in 0u64..files.len() {
+        let p = files[i]
+        if p == "dataset_description.json" || p == "participants.tsv" || p == "participants.json" || p == "README" || p == "README.md" || p == "CHANGES" {
+            continue
+        }
+        let segs = p.split("/")
+        let folder_sub = ""
+        let folder_ses = ""
+        let folder_mod = ""
+        if segs.len() >= 2u64 {
+            if segs[0u64].starts_with("sub-") {
+                folder_sub = segs[0u64].clone()
+                let sub_label = folder_sub[4u64..folder_sub.len()]
+                if !is_all_alnum(sub_label) {
+                    push_issue(mut issues, .Error, "INVALID_ENTITY_LABEL", p, "subject folder label must be alphanumeric")
+                }
+                push_unique(mut subjects, folder_sub)
+            }
+            if segs.len() >= 3u64 && segs[1u64].starts_with("ses-") {
+                folder_ses = segs[1u64].clone()
+            }
+            let mod_idx = segs.len() - 2u64
+            if is_known_modality_dir(segs[mod_idx]) {
+                folder_mod = segs[mod_idx].clone()
+                push_unique(mut modalities, folder_mod)
+            }
+        }
+
+        let parsed = parse_bids_filename(p)
+        // Track one primary biosignal/imaging file for sidecar inheritance output.
+        if sample_target.is_empty() && (parsed.suffix == "eeg" || parsed.suffix == "ieeg" || parsed.suffix == "meg" || parsed.suffix == "bold" || parsed.suffix == "T1w" || parsed.suffix == "motion") && !p.ends_with(".json") {
+            sample_target = p.clone()
+        }
+
+        // Validate entity grammar, duplicate keys, and canonical order.
+        let prev_rank = 0u64
+        let seen_keys: Vec<str> = []
+        for ei in 0u64..parsed.entities.len() {
+            let ent = parsed.entities[ei]
+            if ent.value.is_empty() {
+                push_issue(mut issues, .Error, "MALFORMED_ENTITY", p, "entity '${ent.key}' is missing '-<label>'")
+                continue
+            }
+            if !is_all_alnum(ent.value) {
+                push_issue(mut issues, .Error, "INVALID_ENTITY_LABEL", p, "entity '${ent.key}-${ent.value}' label must be alphanumeric")
+            }
+            if ent.key == "run" && !is_all_digits(ent.value) {
+                push_issue(mut issues, .Error, "INVALID_RUN_INDEX", p, "run entity must contain only digits")
+            }
+            if ent.order_rank == 999u64 {
+                push_issue(mut issues, .Warning, "UNKNOWN_ENTITY", p, "unrecognized BIDS entity '${ent.key}'")
+            } else if ent.order_rank < prev_rank {
+                push_issue(mut issues, .Error, "ENTITY_ORDER_INVALID", p, "entity '${ent.key}' appears out of canonical BIDS order")
+            } else {
+                prev_rank = ent.order_rank
+            }
+            if seen_keys.contains(ent.key) {
+                push_issue(mut issues, .Error, "DUPLICATE_ENTITY", p, "duplicate entity key '${ent.key}'")
+            } else {
+                seen_keys.push(ent.key.clone())
+            }
+        }
+
+        // Check folder-filename agreement for sub- and ses-
+        if !folder_sub.is_empty() {
+            let want_sub = folder_sub[4u64..folder_sub.len()]
+            match get_entity(parsed, "sub") {
+                .Some(got_sub) => {
+                    if got_sub != want_sub {
+                        push_issue(mut issues, .Error, "SUBJECT_MISMATCH", p, "filename sub-$got_sub does not match folder $folder_sub")
+                    }
+                }
+                .None => push_issue(mut issues, .Error, "MISSING_SUB_ENTITY", p, "file inside $folder_sub is missing sub- entity"),
+            }
+        }
+        if !folder_ses.is_empty() {
+            let want_ses = folder_ses[4u64..folder_ses.len()]
+            match get_entity(parsed, "ses") {
+                .Some(got_ses) => {
+                    if got_ses != want_ses {
+                        push_issue(mut issues, .Error, "SESSION_MISMATCH", p, "filename ses-$got_ses does not match folder $folder_ses")
+                    }
+                }
+                .None => push_issue(mut issues, .Error, "MISSING_SES_ENTITY", p, "file inside $folder_ses is missing ses- entity"),
+            }
+        }
+
+        if !folder_mod.is_empty() && !is_known_suffix(parsed.suffix) {
+            push_issue(mut issues, .Warning, "UNKNOWN_SUFFIX", p, "unrecognized suffix '${parsed.suffix}' inside '$folder_mod/'")
+        }
+
+        // Validate JSON syntax on sidecars
+        if p.ends_with(".json") {
+            let txt = FsTreeCap.read_text(p) catch {
+                BidsError.FileNotFound { .. } => {
+                    push_issue(mut issues, .Error, "IO_READ_FAILED", p, "unable to read sidecar JSON")
+                    ""
+                }
+                BidsError.InvalidJson { detail } => {
+                    push_issue(mut issues, .Error, "JSON_INVALID", p, detail)
+                    ""
+                }
+            }
+            let sidecar_parsed = true
+            let jv = std.json.Value.parse(txt) catch {
+                std.json.Bad { .. } => {
+                    sidecar_parsed = false
+                    push_issue(mut issues, .Error, "JSON_INVALID", p, "sidecar JSON is malformed")
+                    std.json.Value.Null
+                }
+            }
+            if sidecar_parsed && !jv.is_object() {
+                push_issue(mut issues, .Error, "JSON_INVALID", p, "sidecar JSON root must be an object")
+            }
+        }
+
+        // Validate TSV schemas
+        if p.ends_with("_events.tsv") {
+            let txt = FsTreeCap.read_text(p) catch {
+                BidsError.FileNotFound { .. } => {
+                    push_issue(mut issues, .Error, "IO_READ_FAILED", p, "unable to read events.tsv")
+                    ""
+                }
+                BidsError.InvalidJson { detail } => {
+                    push_issue(mut issues, .Error, "JSON_INVALID", p, detail)
+                    ""
+                }
+            }
+            let lines = txt.lines()
+            if lines.is_empty() {
+                push_issue(mut issues, .Error, "TSV_EMPTY", p, "events.tsv is empty")
+            } else {
+                let hdr = split_tsv_header(txt)
+                let onset_opt = find_col(hdr.view_of(), "onset")
+                let dur_opt = find_col(hdr.view_of(), "duration")
+                if onset_opt.is_none() || dur_opt.is_none() {
+                    push_issue(mut issues, .Error, "EVENTS_MISSING_COLUMNS", p, "events.tsv requires 'onset' and 'duration' columns")
+                } else {
+                    let oi = onset_opt ?? 0u64
+                    let di = dur_opt ?? 1u64
+                    for li in 1u64..lines.len() {
+                        let line = lines[li].trim()
+                        if line.is_empty() { continue }
+                        let row = line.split("\t")
+                        if oi >= row.len() || di >= row.len() {
+                            push_issue(mut issues, .Error, "TSV_COLUMN_MISMATCH", p, "events.tsv row missing required columns")
+                        } else if !is_tsv_num_or_na(row[oi], false) || !is_tsv_num_or_na(row[di], true) {
+                            push_issue(mut issues, .Error, "EVENTS_NON_NUMERIC", p, "onset must be finite numeric/'n/a' and duration must be finite >= 0 or 'n/a'")
+                        }
+                    }
+                }
+            }
+        } else if p.ends_with("_channels.tsv") {
+            let txt = FsTreeCap.read_text(p) catch {
+                BidsError.FileNotFound { .. } => {
+                    push_issue(mut issues, .Error, "IO_READ_FAILED", p, "unable to read channels.tsv")
+                    ""
+                }
+                BidsError.InvalidJson { detail } => {
+                    push_issue(mut issues, .Error, "JSON_INVALID", p, detail)
+                    ""
+                }
+            }
+            let lines = txt.lines()
+            let hdr = split_tsv_header(txt)
+            let ni = find_col(hdr.view_of(), "name")
+            let ti = find_col(hdr.view_of(), "type")
+            let ui = find_col(hdr.view_of(), "units")
+            if ni.is_none() || ti.is_none() || ui.is_none() {
+                push_issue(mut issues, .Error, "CHANNELS_MISSING_COLUMNS", p, "channels.tsv requires 'name', 'type', and 'units' columns")
+            } else {
+                let name_idx = ni ?? 0u64
+                let cnames: Vec<str> = []
+                for li in 1u64..lines.len() {
+                    let line = lines[li].trim()
+                    if line.is_empty() { continue }
+                    let row = line.split("\t")
+                    if name_idx < row.len() {
+                        push_unique(mut cnames, row[name_idx].trim())
+                    }
+                }
+                chan_dirs.push(dir_of(p))
+                chan_names_by_dir.push(cnames)
+            }
+        } else if p.ends_with("_electrodes.tsv") {
+            let txt = FsTreeCap.read_text(p) catch {
+                BidsError.FileNotFound { .. } => {
+                    push_issue(mut issues, .Error, "IO_READ_FAILED", p, "unable to read electrodes.tsv")
+                    ""
+                }
+                BidsError.InvalidJson { detail } => {
+                    push_issue(mut issues, .Error, "JSON_INVALID", p, detail)
+                    ""
+                }
+            }
+            let lines = txt.lines()
+            let hdr = split_tsv_header(txt)
+            let ni = find_col(hdr.view_of(), "name")
+            let xi = find_col(hdr.view_of(), "x")
+            let yi = find_col(hdr.view_of(), "y")
+            let zi = find_col(hdr.view_of(), "z")
+            if ni.is_none() || xi.is_none() || yi.is_none() || zi.is_none() {
+                push_issue(mut issues, .Error, "ELECTRODES_MISSING_COLUMNS", p, "electrodes.tsv requires 'name', 'x', 'y', and 'z' columns")
+            } else {
+                let name_idx = ni ?? 0u64
+                let x_idx = xi ?? 1u64
+                let y_idx = yi ?? 2u64
+                let z_idx = zi ?? 3u64
+                let enames: Vec<str> = []
+                for li in 1u64..lines.len() {
+                    let line = lines[li].trim()
+                    if line.is_empty() { continue }
+                    let row = line.split("\t")
+                    if name_idx < row.len() {
+                        push_unique(mut enames, row[name_idx].trim())
+                    }
+                    if x_idx >= row.len() || y_idx >= row.len() || z_idx >= row.len() {
+                        push_issue(mut issues, .Error, "TSV_COLUMN_MISMATCH", p, "electrodes.tsv row missing required coordinate columns")
+                    } else if !is_tsv_num_or_na(row[x_idx], false) || !is_tsv_num_or_na(row[y_idx], false) || !is_tsv_num_or_na(row[z_idx], false) {
+                        push_issue(mut issues, .Error, "ELECTRODES_NON_NUMERIC", p, "electrode x, y, z coordinates must be finite numeric or 'n/a'")
+                    }
+                }
+                elec_dirs.push(dir_of(p))
+                elec_names_by_dir.push(enames)
+            }
+        }
+    }
+
+    // 4. Cross-file referential integrity: subjects vs participants.tsv
+    if has_participants_tsv {
+        for i in 0u64..subjects.len() {
+            if !participants_ids.contains(subjects[i]) {
+                push_issue(mut issues, .Error, "SUBJECT_NOT_IN_PARTICIPANTS", "participants.tsv", "subject folder ${subjects[i]} missing from participants.tsv")
+            }
+        }
+    }
+
+    // 5. Cross-file referential integrity: channels.tsv vs electrodes.tsv in same dir
+    for ei in 0u64..elec_dirs.len() {
+        let edir = elec_dirs[ei]
+        for ci in 0u64..chan_dirs.len() {
+            if chan_dirs[ci] == edir {
+                let cnames = chan_names_by_dir[ci]
+                let enames = elec_names_by_dir[ei]
+                for ni in 0u64..enames.len() {
+                    if !cnames.contains(enames[ni]) {
+                        push_issue(mut issues, .Warning, "ELECTRODE_NOT_IN_CHANNELS", edir, "electrode '${enames[ni]}' not listed in channels.tsv")
+                    }
+                }
+            }
+        }
+    }
+
+    let inherited: Vec<InheritedField> = if !sample_target.is_empty() {
+        resolve_sidecar_inheritance(sample_target, files.view_of())
+    } else {
+        []
+    }
+
+    let err_cnt = 0u64
+    let warn_cnt = 0u64
+    for i in 0u64..issues.len() {
+        match issues[i].severity {
+            .Error => err_cnt = err_cnt + 1u64
+            .Warning => warn_cnt = warn_cnt + 1u64
+        }
+    }
+
+    BidsReport {
+        valid: err_cnt == 0u64,
+        file_count: files.len(),
+        error_count: err_cnt,
+        warning_count: warn_cnt,
+        subjects: subjects,
+        modalities: modalities,
+        issues: issues,
+        sample_sidecar_target: sample_target,
+        inherited_fields: inherited,
+    }
+}
+
+// ============================================================================
+// JSON API (Zero Host Capabilities)
+// ============================================================================
+
+priv fn write_err(mut w: std.json.Writer, msg: str) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("module", "blood_bids")
+    w.field_str("error", msg)
+    w.end_object()
+}
+
+/// Validate a virtual BIDS dataset described by JSON `{ "files": { "<path>": "<content>", ... } }`.
+pub fn validate_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.with_capacity(1024u64)
+    let val = std.json.Value.parse_bytes(input) catch {
+        std.json.Bad { .. } => {
+            write_err(mut w, "invalid UTF-8 JSON input")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    let files_map: Map<str, str> = Map.new()
+    if val.get_view("files") is .Some(fv) {
+        if fv is .Object { keys: jk, values: jv } {
+            for i in 0u64..jk.len() {
+                if jv[i].as_str() is .Some(txt) {
+                    files_map.insert(jk[i].clone(), txt)
+                } else {
+                    write_err(mut w, "'files' values must all be UTF-8 strings")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+        } else {
+            write_err(mut w, "'files' must be a JSON object mapping paths to text contents")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    } else {
+        write_err(mut w, "missing required field 'files'")
+        out.push_bytes(w.view_of())
+        return ()
+    }
+
+    let report = provide { MemFsTree(files_map) } {
+        validate_dataset()
+    }
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("module", "blood_bids")
+    w.field_bool("valid", report.valid)
+    w.field_u64("fileCount", report.file_count)
+    w.field_u64("errorCount", report.error_count)
+    w.field_u64("warningCount", report.warning_count)
+
+    w.key("subjects")
+    w.begin_array()
+    for i in 0u64..report.subjects.len() { w.str(report.subjects[i]) }
+    w.end_array()
+
+    w.key("modalities")
+    w.begin_array()
+    for i in 0u64..report.modalities.len() { w.str(report.modalities[i]) }
+    w.end_array()
+
+    w.field_str("sidecarTarget", report.sample_sidecar_target)
+    w.key("inheritedSidecar")
+    w.begin_array()
+    for i in 0u64..report.inherited_fields.len() {
+        let f = report.inherited_fields[i]
+        w.begin_object()
+        w.field_str("key", f.key)
+        w.field_str("value", f.value_json)
+        w.field_str("source", f.source_path)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("issues")
+    w.begin_array()
+    for i in 0u64..report.issues.len() {
+        let iss = report.issues[i]
+        w.begin_object()
+        let sev_s = match iss.severity {
+            .Error => "error"
+            .Warning => "warning"
+        }
+        w.field_str("severity", sev_s)
+        w.field_str("code", iss.code)
+        w.field_str("path", iss.path)
+        w.field_str("message", iss.message)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    out.push_bytes(w.view_of())
+}

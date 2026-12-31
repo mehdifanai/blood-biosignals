@@ -1,0 +1,199 @@
+namespace blood_sdc
+
+test "linear epsilon budget split, spend, and reject overspend" {
+    let b0 = match budget_new(1.0) {
+        .Ok(b) => b
+        .Err(_) => assert false
+    }
+    let (part, rest) = match budget_split(move b0, 0.4) {
+        .Split { allocated, rest } => (allocated, rest)
+        .Rejected { returned, error: _ } => {
+            let _ = budget_exhaust(move returned)
+            assert false
+            return ()
+        }
+    }
+    let r_part = match budget_spend(move part, 0.4, 100.0, 1.0, 7u64) {
+        .Spent { noisy_value, noise, scale, receipt, remainder } => {
+            assert scale == 2.5
+            assert std.f64.abs((noisy_value - 100.0) - noise) < 1.0e-9
+            assert receipt.remaining_milli == 0u64
+            budget_exhaust(move remainder)
+        }
+        .Rejected { returned, error: _ } => {
+            let _ = budget_exhaust(move returned)
+            assert false
+            BudgetReceipt { spent_milli: 0u64, remaining_milli: 0u64, operations: 0u64 }
+        }
+    }
+    assert r_part.operations == 1u64
+
+    // Overspending the remaining 0.6 budget by asking for 0.9 must reject and return it cleanly.
+    let r_rest = match budget_spend(move rest, 0.9, 100.0, 1.0, 9u64) {
+        .Spent { noisy_value: _, noise: _, scale: _, receipt: _, remainder } => {
+            let _ = budget_exhaust(move remainder)
+            assert false
+            BudgetReceipt { spent_milli: 0u64, remaining_milli: 0u64, operations: 0u64 }
+        }
+        .Rejected { returned, error } => {
+            match error {
+                .InsufficientBudget { .. } => ()
+                _ => assert false
+            }
+            budget_exhaust(move returned)
+        }
+    }
+    assert r_rest.remaining_milli == 600u64
+}
+
+test "primary (0, k] and secondary suppression clears exact leak" {
+    let tbl: Vec<Vec<u64>> = [
+        [3u64, 18u64, 24u64],
+        [22u64, 15u64, 19u64],
+        [14u64, 27u64, 31u64],
+    ]
+    let res = suppress_table(tbl.view_of(), 5u64)?
+    assert res.primary_count == 1u64
+    assert res.secondary_count >= 3u64
+    assert res.audit.clean
+    assert res.audit.leak_count == 0u64
+    assert res.states[0u64][0u64] == .Primary
+    assert res.audit.lower_bounds[0u64][0u64] == 0u64
+    assert res.audit.upper_bounds[0u64][0u64] > 5u64
+}
+
+test "back-calculation auditor catches unprotected singleton cell" {
+    let tbl: Vec<Vec<u64>> = [
+        [3u64, 20u64],
+        [18u64, 25u64],
+    ]
+    let states: Vec<Vec<CellState>> = [
+        [.Primary, .Open],
+        [.Open, .Open],
+    ]
+    let audit = audit_back_calculation(tbl.view_of(), states.view_of(), 5u64)?
+    assert !audit.clean
+    assert audit.leak_count == 1u64
+    assert audit.findings[0u64].exact_leak
+    assert audit.findings[0u64].lower_bound == 3u64
+    assert audit.findings[0u64].upper_bound == 3u64
+}
+
+test "zero cells are excluded from (0, k] primary suppression" {
+    let tbl: Vec<Vec<u64>> = [
+        [0u64, 20u64],
+        [15u64, 30u64],
+    ]
+    let res = suppress_table(tbl.view_of(), 5u64)?
+    assert res.primary_count == 0u64
+    assert res.secondary_count == 0u64
+    assert res.audit.clean
+}
+
+test "nk dominance and p-rule concentration checks" {
+    let dominated: Vec<f64> = [85.0, 10.0, 5.0]
+    let d1 = check_nk_dominance(dominated.view_of(), 1u64, 80.0)?
+    assert d1.sensitive
+    let p1 = check_p_rule(dominated.view_of(), 20.0)?
+    assert p1.sensitive
+
+    let balanced: Vec<f64> = [20.0, 20.0, 20.0, 20.0, 20.0]
+    let d2 = check_nk_dominance(balanced.view_of(), 1u64, 50.0)?
+    assert !d2.sensitive
+    let p2 = check_p_rule(balanced.view_of(), 20.0)?
+    assert !p2.sensitive
+}
+
+test "json api handles valid request and malformed input" {
+    let ok_in = """
+        {"table":[[12,3,25],[30,18,4],[15,22,19]],"k":5,"epsilon":1.0,"spend_epsilon":0.4,"contributors":[85,10,5]}
+        """
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    suppress_json_bytes_into(std.bytes.of_str(ok_in).view_of(), mut out)
+    let s = out.to_str()?
+    assert s.contains("\"ok\":true")
+    assert s.contains("\"auditClean\":true")
+    assert s.contains("\"accepted\":true")
+
+    let bad_out = std.bytes.Bytes.with_capacity(128u64)
+    suppress_json_bytes_into(std.bytes.of_str("{bad").view_of(), mut bad_out)
+    let bs = bad_out.to_str()?
+    assert bs.contains("\"ok\":false")
+}
+
+test "verify_property_zero_reconstruction_across_random_tables" {
+    verify.property(seed: 20261231u64, trials: 120u64) { mut t =>
+        let rows = 3u64 + t.pick(4u64)
+        let cols = 3u64 + t.pick(4u64)
+        let k = 1u64 + t.pick(6u64)
+        let tbl: Vec<Vec<u64>> = []
+        for r in 0u64..rows {
+            let row: Vec<u64> = []
+            for c in 0u64..cols {
+                // Ensure each row and column has at least one cell > k on the diagonal so
+                // complementary suppression is mathematically feasible with published marginals.
+                let v = if r == c {
+                    k + 5u64 + t.pick(35u64)
+                } else {
+                    let kind = t.pick(5u64)
+                    if kind == 0u64 {
+                        0u64
+                    } else if kind == 1u64 {
+                        1u64 + t.pick(k)
+                    } else {
+                        k + 1u64 + t.pick(40u64)
+                    }
+                }
+                row.push(v)
+            }
+            tbl.push(row)
+        }
+        let res = suppress_table(tbl.view_of(), k)?
+        // Zero-reconstruction invariant: no suppressed cell can be narrowed back into (0, k] or exact value.
+        assert res.audit.clean
+        assert res.audit.leak_count == 0u64
+        for r in 0u64..rows {
+            for c in 0u64..cols {
+                let v = tbl[r][c]
+                if v > 0u64 && v <= k {
+                    assert res.states[r][c] == .Primary
+                }
+                if res.states[r][c] != .Open {
+                    let lo = res.audit.lower_bounds[r][c]
+                    let hi = res.audit.upper_bounds[r][c]
+                    assert !(lo == hi)
+                    assert !(lo > 0u64 && hi <= k)
+                }
+            }
+        }
+        true
+    }
+}
+
+test "unprotectable zero-marginal table honestly reports leak" {
+    let tbl: Vec<Vec<u64>> = [
+        [3u64, 20u64],
+        [0u64, 0u64],
+    ]
+    let res = suppress_table(tbl.view_of(), 5u64)?
+    // Because row 1 sums to 0, published marginals mathematically disclose cell (0,0) = 3.
+    assert !res.audit.clean
+    assert res.audit.leak_count >= 1u64
+}
+
+test "small-marginal 2x2 table and bad json parameter types fail closed" {
+    let small: Vec<Vec<u64>> = [
+        [3u64, 4u64],
+        [1u64, 2u64],
+    ]
+    let res = suppress_table(small.view_of(), 5u64)?
+    assert !res.audit.clean
+
+    let out_k = std.bytes.Bytes.with_capacity(128u64)
+    suppress_json_bytes_into(std.bytes.of_str("{\"table\":[[3,20],[18,25]],\"k\":-1}").view_of(), mut out_k)
+    assert out_k.to_str()?.contains("\"ok\":false")
+
+    let out_dp = std.bytes.Bytes.with_capacity(256u64)
+    suppress_json_bytes_into(std.bytes.of_str("{\"table\":[[10,20],[30,40]],\"k\":5,\"epsilon\":1.0,\"spend_epsilon\":\"bad\"}").view_of(), mut out_dp)
+    assert out_dp.to_str()?.contains("\"accepted\":false")
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "biosignals_cli"
+    version: "0.1.0"
+    entry: "biosignals_cli.main"
+    caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "blood_sdc", source: .Path { path: "../pkg/sdc" }, caps: [] }
+        Dep { name: "blood_biostat", source: .Path { path: "../pkg/biostat" }, caps: [] }
+        Dep { name: "blood_bids", source: .Path { path: "../pkg/bids" }, caps: [] }
+        Dep { name: "blood_wfdb", source: .Path { path: "../pkg/wfdb" }, caps: [] }
+        Dep { name: "blood_xdf", source: .Path { path: "../pkg/xdf" }, caps: [] }
+        Dep { name: "blood_c3d", source: .Path { path: "../pkg/c3d" }, caps: [] }
+    ]
+}

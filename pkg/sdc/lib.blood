@@ -1,0 +1,1147 @@
+namespace blood_sdc
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_SMALL_CELL_K: u64 = 5u64
+pub const MAX_ROWS: u64 = 128u64
+pub const MAX_COLS: u64 = 128u64
+
+/// Typed fail-closed error taxonomy for Statistical Disclosure Control & DP budgeting.
+@derive(Show, Eq)
+pub enum SdcError {
+    InvalidBudget { detail: str },
+    InsufficientBudget { requested_milli: u64, remaining_milli: u64 },
+    InvalidTable { detail: str },
+    InvalidParameter { detail: str },
+    InvalidJson { detail: str },
+}
+
+/// Receipt proving a privacy-budget transaction completed (non-linear audit record).
+@derive(Copy, Show, Eq)
+pub struct BudgetReceipt {
+    pub spent_milli: u64,
+    pub remaining_milli: u64,
+    pub operations: u64,
+}
+
+/// Compile-time single-use differential-privacy budget token.
+/// Because this struct is `linear`, the Blood compiler forbids silently dropping,
+/// copying, or reusing a spent budget; callers must consume it via `split`, `spend`,
+/// or `exhaust`.
+pub linear struct EpsilonBudget {
+    priv remaining: f64,
+    priv total_spent: f64,
+    priv ops: u64,
+}
+
+/// Outcome of linearly splitting an `EpsilonBudget`.
+pub enum SplitOutcome {
+    Split { allocated: EpsilonBudget, rest: EpsilonBudget },
+    Rejected { returned: EpsilonBudget, error: SdcError },
+}
+
+/// Outcome of linearly spending from an `EpsilonBudget` to apply Laplace noise.
+pub enum SpendOutcome {
+    Spent {
+        noisy_value: f64,
+        noise: f64,
+        scale: f64,
+        receipt: BudgetReceipt,
+        remainder: EpsilonBudget,
+    },
+    Rejected {
+        returned: EpsilonBudget,
+        error: SdcError,
+    },
+}
+
+priv fn to_milli(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0u64
+    }
+    std.f64.round(x * 1000.0).to_u64()
+}
+
+/// Create a fresh linear differential-privacy budget. Returns `.Err` if `total` is non-finite or `<= 0`.
+pub fn budget_new(total: f64) -> Result<EpsilonBudget, SdcError> {
+    if !std.f64.is_finite(total) || total <= 0.0 {
+        return .Err(.InvalidBudget { detail: "epsilon budget must be finite and > 0" })
+    }
+    .Ok(EpsilonBudget { remaining: total, total_spent: 0.0, ops: 0u64 })
+}
+
+/// Inspect remaining epsilon without consuming the linear token.
+pub fn budget_remaining(b: EpsilonBudget) -> f64 {
+    b.remaining
+}
+
+/// Inspect total spent epsilon without consuming the linear token.
+pub fn budget_spent(b: EpsilonBudget) -> f64 {
+    b.total_spent
+}
+
+/// Split `amount` out of a linear `EpsilonBudget`, returning `(allocated, rest)` linearly.
+/// On invalid or insufficient `amount`, returns the original budget unconsumed in `.Rejected`.
+pub fn budget_split(move b: EpsilonBudget, amount: f64) -> SplitOutcome {
+    if !std.f64.is_finite(amount) || amount <= 0.0 {
+        return .Rejected {
+            returned: b,
+            error: .InvalidBudget { detail: "split amount must be finite and > 0" },
+        }
+    }
+    let rem = b.remaining
+    if amount > rem {
+        let req_m = to_milli(amount)
+        let rem_m = to_milli(rem)
+        return .Rejected {
+            returned: b,
+            error: .InsufficientBudget { requested_milli: req_m, remaining_milli: rem_m },
+        }
+    }
+    let EpsilonBudget { remaining: rem, total_spent: spent, ops: ops } = b
+    let left = EpsilonBudget { remaining: amount, total_spent: 0.0, ops: 0u64 }
+    let right = EpsilonBudget { remaining: rem - amount, total_spent: spent, ops: ops }
+    .Split { allocated: left, rest: right }
+}
+
+/// Deterministic inverse-CDF Laplace noise using uniform `u` in `(0, 1)`.
+pub fn laplace_noise_from_uniform(u_raw: f64, sensitivity: f64, epsilon: f64) -> f64 fails { SdcError } {
+    if !std.f64.is_finite(sensitivity) || sensitivity <= 0.0 {
+        fail .InvalidParameter { detail: "sensitivity must be finite and > 0" }
+    }
+    if !std.f64.is_finite(epsilon) || epsilon <= 0.0 {
+        fail .InvalidParameter { detail: "epsilon must be finite and > 0" }
+    }
+    if !std.f64.is_finite(u_raw) || u_raw <= 0.0 || u_raw >= 1.0 {
+        fail .InvalidParameter { detail: "uniform draw u must lie strictly in (0, 1)" }
+    }
+    let scale = sensitivity / epsilon
+    let centered = u_raw - 0.5
+    let mag = 1.0 - 2.0 * std.f64.abs(centered)
+    let clamped = if mag < 1.0e-15 { 1.0e-15 } else { mag }
+    let sgn = if centered < 0.0 { -1.0 } else { 1.0 }
+    -scale * sgn * std.f64.ln(clamped)
+}
+
+@overflow(wrap)
+priv fn splitmix64(seed: u64) -> u64 {
+    let z = seed + 11400714819323198485u64
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    z ^ (z >> 31u64)
+}
+
+/// Pure deterministic SplitMix64 uniform draw strictly inside `(0, 1)` (zero host `.Random` cap).
+pub fn deterministic_uniform(seed: u64) -> f64 {
+    let z = splitmix64(seed)
+    // Use top 53 bits mapped to (0, 1) excluding endpoints 0.0 and 1.0.
+    let mant = z >> 11u64
+    let denom = 9007199254740994.0 // 2^53 + 2
+    (mant.to_f64() + 1.0) / denom
+}
+
+/// Linearly spend `amount` of privacy budget to add Laplace noise to `value`.
+/// Consumes `b` and returns either `.Spent` with the remaining budget + receipt,
+/// or `.Rejected` returning `b` intact.
+pub fn budget_spend(
+    move b: EpsilonBudget,
+    amount: f64,
+    value: f64,
+    sensitivity: f64,
+    seed: u64,
+) -> SpendOutcome {
+    if !std.f64.is_finite(amount) || amount <= 0.0 {
+        return .Rejected {
+            returned: b,
+            error: .InvalidBudget { detail: "spend amount must be finite and > 0" },
+        }
+    }
+    if !std.f64.is_finite(value) {
+        return .Rejected {
+            returned: b,
+            error: .InvalidParameter { detail: "value must be finite" },
+        }
+    }
+    if !std.f64.is_finite(sensitivity) || sensitivity <= 0.0 {
+        return .Rejected {
+            returned: b,
+            error: .InvalidParameter { detail: "sensitivity must be finite and > 0" },
+        }
+    }
+    let rem = b.remaining
+    if amount > rem {
+        let req_m = to_milli(amount)
+        let rem_m = to_milli(rem)
+        return .Rejected {
+            returned: b,
+            error: .InsufficientBudget { requested_milli: req_m, remaining_milli: rem_m },
+        }
+    }
+    let scale = sensitivity / amount
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        return .Rejected {
+            returned: b,
+            error: .InvalidParameter { detail: "privacy noise scale overflowed or became non-finite" },
+        }
+    }
+    let u = deterministic_uniform(seed)
+    let noise = laplace_noise_from_uniform(u, sensitivity, amount) catch {
+        e => {
+            return .Rejected { returned: b, error: e }
+        }
+    }
+    if !std.f64.is_finite(noise) || !std.f64.is_finite(value + noise) {
+        return .Rejected {
+            returned: b,
+            error: .InvalidParameter { detail: "noisy release value overflowed or became non-finite" },
+        }
+    }
+    let EpsilonBudget { remaining: cur_rem, total_spent: cur_spent, ops: cur_ops } = b
+    let next_rem = cur_rem - amount
+    let next_spent = cur_spent + amount
+    let next_ops = cur_ops + 1u64
+    let receipt = BudgetReceipt {
+        spent_milli: to_milli(next_spent),
+        remaining_milli: to_milli(next_rem),
+        operations: next_ops,
+    }
+    .Spent {
+        noisy_value: value + noise,
+        noise: noise,
+        scale: sensitivity / amount,
+        receipt: receipt,
+        remainder: EpsilonBudget { remaining: next_rem, total_spent: next_spent, ops: next_ops },
+    }
+}
+
+/// Explicitly close/consume an `EpsilonBudget`, returning its final audit receipt.
+pub fn budget_exhaust(move b: EpsilonBudget) -> BudgetReceipt {
+    let EpsilonBudget { remaining: rem, total_spent: spent, ops: ops } = b
+    BudgetReceipt {
+        spent_milli: to_milli(spent),
+        remaining_milli: to_milli(rem),
+        operations: ops,
+    }
+}
+
+// ============================================================================
+// Suppression & Concentration Checks
+// ============================================================================
+
+/// Kind of disclosure suppression applied to a table cell.
+@derive(Copy, Show, Eq)
+pub enum CellState {
+    Open,
+    Primary,
+    Secondary,
+}
+
+/// Disclosive bound finding from the algebraic back-calculation leak auditor.
+@derive(Copy, Show, Eq)
+pub struct LeakFinding {
+    pub row: u64,
+    pub col: u64,
+    pub state: CellState,
+    pub lower_bound: u64,
+    pub upper_bound: u64,
+    pub exact_leak: bool,
+    pub narrowed_into_small_cell: bool,
+}
+
+/// Tightened integer feasibility bounds for every cell in a 2D table.
+@derive(Show)
+pub struct AuditReport {
+    pub clean: bool,
+    pub leak_count: u64,
+    pub findings: Vec<LeakFinding>,
+    pub lower_bounds: Vec<Vec<u64>>,
+    pub upper_bounds: Vec<Vec<u64>>,
+}
+
+/// Complete suppression result for a 2D contingency table with marginals.
+@derive(Show)
+pub struct SuppressionResult {
+    pub rows: u64,
+    pub cols: u64,
+    pub k: u64,
+    pub counts: Vec<Vec<u64>>,
+    pub row_totals: Vec<u64>,
+    pub col_totals: Vec<u64>,
+    pub grand_total: u64,
+    pub states: Vec<Vec<CellState>>,
+    pub primary_count: u64,
+    pub secondary_count: u64,
+    pub audit: AuditReport,
+}
+
+/// Result of `(n, k)`-dominance concentration rule on a cell's contributor amounts.
+@derive(Copy, Show, Eq)
+pub struct DominanceResult {
+    pub sensitive: bool,
+    pub top_n_share_pct_milli: u64,
+    pub threshold_pct_milli: u64,
+    pub contributor_count: u64,
+}
+
+/// Result of `p%`-rule concentration check on a cell's contributor amounts.
+@derive(Copy, Show, Eq)
+pub struct PRuleResult {
+    pub sensitive: bool,
+    pub largest: f64,
+    pub second_largest: f64,
+    pub remainder: f64,
+    pub threshold: f64,
+}
+
+/// Validate rectangular non-negative 2D table dimensions.
+pub fn validate_table(counts: [Vec<u64>]) -> (u64, u64) fails { SdcError } {
+    let rows = counts.len()
+    if rows == 0u64 || rows > MAX_ROWS {
+        fail .InvalidTable { detail: "table row count must be in 1..=128" }
+    }
+    let cols = counts[0u64].len()
+    if cols == 0u64 || cols > MAX_COLS {
+        fail .InvalidTable { detail: "table column count must be in 1..=128" }
+    }
+    for r in 0u64..rows {
+        if counts[r].len() != cols {
+            fail .InvalidTable { detail: "table must be rectangular (all rows same length)" }
+        }
+    }
+    (rows, cols)
+}
+
+/// `(n, k)`-dominance rule: returns sensitive if top `n` contributors account for `>= k%` of total.
+pub fn check_nk_dominance(contributions: [f64], n: u64, k_pct: f64) -> DominanceResult fails { SdcError } {
+    if n == 0u64 {
+        fail .InvalidParameter { detail: "dominance n must be >= 1" }
+    }
+    if !std.f64.is_finite(k_pct) || k_pct <= 0.0 || k_pct > 100.0 {
+        fail .InvalidParameter { detail: "dominance k% must be in (0, 100]" }
+    }
+    let total = 0.0
+    let pos: Vec<f64> = []
+    for i in 0u64..contributions.len() {
+        let v = contributions[i]
+        if !std.f64.is_finite(v) || v < 0.0 {
+            fail .InvalidParameter { detail: "contributions must be finite and >= 0" }
+        }
+        if v > 0.0 {
+            pos.push(v)
+            total = total + v
+        }
+    }
+    if pos.is_empty() || total <= 0.0 {
+        return DominanceResult {
+            sensitive: false,
+            top_n_share_pct_milli: 0u64,
+            threshold_pct_milli: to_milli(k_pct),
+            contributor_count: 0u64,
+        }
+    }
+    std.slice.sort_f64(mut pos.items.slice_mut(0u64, pos.len()))
+    let top_sum = 0.0
+    let take = if n < pos.len() { n } else { pos.len() }
+    for i in 0u64..take {
+        top_sum = top_sum + pos[pos.len() - 1u64 - i]
+    }
+    let share_pct = (top_sum / total) * 100.0
+    // Tiny epsilon tolerance prevents 80.00000000000001 vs 80.0 rounding flicker.
+    let sensitive = share_pct + 1.0e-9 >= k_pct
+    DominanceResult {
+        sensitive: sensitive,
+        top_n_share_pct_milli: to_milli(share_pct),
+        threshold_pct_milli: to_milli(k_pct),
+        contributor_count: pos.len(),
+    }
+}
+
+/// `p%`-rule: sensitive if `total - largest - second_largest < (p / 100) * largest`.
+pub fn check_p_rule(contributions: [f64], p_pct: f64) -> PRuleResult fails { SdcError } {
+    if !std.f64.is_finite(p_pct) || p_pct <= 0.0 || p_pct > 100.0 {
+        fail .InvalidParameter { detail: "p-rule parameter must be in (0, 100]" }
+    }
+    let total = 0.0
+    let pos: Vec<f64> = []
+    for i in 0u64..contributions.len() {
+        let v = contributions[i]
+        if !std.f64.is_finite(v) || v < 0.0 {
+            fail .InvalidParameter { detail: "contributions must be finite and >= 0" }
+        }
+        if v > 0.0 {
+            pos.push(v)
+            total = total + v
+        }
+    }
+    if pos.is_empty() {
+        return PRuleResult {
+            sensitive: false,
+            largest: 0.0,
+            second_largest: 0.0,
+            remainder: 0.0,
+            threshold: 0.0,
+        }
+    }
+    std.slice.sort_f64(mut pos.items.slice_mut(0u64, pos.len()))
+    let largest = pos[pos.len() - 1u64]
+    let second = if pos.len() >= 2u64 { pos[pos.len() - 2u64] } else { 0.0 }
+    let remainder = total - largest - second
+    if remainder < 0.0 {
+        remainder = 0.0
+    }
+    let threshold = (p_pct / 100.0) * largest
+    // Sensitive when <= 2 contributors or remainder strictly below threshold.
+    let sensitive = pos.len() < 3u64 || remainder + 1.0e-9 < threshold
+    PRuleResult {
+        sensitive: sensitive,
+        largest: largest,
+        second_largest: second,
+        remainder: remainder,
+        threshold: threshold,
+    }
+}
+
+priv fn compute_marginals(counts: [Vec<u64>], rows: u64, cols: u64) -> (Vec<u64>, Vec<u64>, u64) {
+    let row_totals = Vec.filled(rows, 0u64)
+    let col_totals = Vec.filled(cols, 0u64)
+    let grand = 0u64
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            let v = counts[r][c]
+            row_totals[r] = row_totals[r] + v
+            col_totals[c] = col_totals[c] + v
+            grand = grand + v
+        }
+    }
+    (row_totals, col_totals, grand)
+}
+
+/// Algebraic back-calculation leak auditor on a suppressed 2D table with published row/column marginals.
+/// Tightens feasible non-negative integer interval bounds `[lo, hi]` for every suppressed cell
+/// until fixed point, and flags any cell whose exact value is recoverable (`lo == hi`) or
+/// narrowed strictly inside `(0, k]` (`lo > 0 && hi <= k`).
+pub fn audit_back_calculation(
+    counts: [Vec<u64>],
+    states: [Vec<CellState>],
+    k: u64,
+) -> AuditReport fails { SdcError } {
+    let (rows, cols) = validate_table(counts)?
+    if states.len() != rows {
+        fail .InvalidTable { detail: "states row count does not match table" }
+    }
+    let (row_totals, col_totals, _) = compute_marginals(counts, rows, cols)
+
+    let lo: Vec<Vec<u64>> = []
+    let hi: Vec<Vec<u64>> = []
+    let row_rem = Vec.filled(rows, 0u64)
+    let col_rem = Vec.filled(cols, 0u64)
+
+    for r in 0u64..rows {
+        if states[r].len() != cols {
+            fail .InvalidTable { detail: "states column count does not match table" }
+        }
+        let lr: Vec<u64> = []
+        let hr: Vec<u64> = []
+        for c in 0u64..cols {
+            if states[r][c] == .Open {
+                let v = counts[r][c]
+                lr.push(v)
+                hr.push(v)
+            } else {
+                lr.push(0u64)
+                hr.push(0u64)
+                row_rem[r] = row_rem[r] + counts[r][c]
+                col_rem[c] = col_rem[c] + counts[r][c]
+            }
+        }
+        lo.push(lr)
+        hi.push(hr)
+    }
+
+    // Initialize suppressed cell upper bounds to min(row_rem, col_rem).
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            if states[r][c] != .Open {
+                let cap = if row_rem[r] < col_rem[c] { row_rem[r] } else { col_rem[c] }
+                hi[r][c] = cap
+            }
+        }
+    }
+
+    // Fixed-point interval tightening across rows and columns.
+    let iter = 0u64
+    let changed = true
+    while changed && iter < 64u64 {
+        changed = false
+        iter = iter + 1u64
+        for r in 0u64..rows {
+            for c in 0u64..cols {
+                if states[r][c] == .Open {
+                    continue
+                }
+                let r_lo_other = 0u64
+                let r_hi_other = 0u64
+                for cc in 0u64..cols {
+                    if cc != c && states[r][cc] != .Open {
+                        r_lo_other = r_lo_other + lo[r][cc]
+                        r_hi_other = r_hi_other + hi[r][cc]
+                    }
+                }
+                let c_lo_other = 0u64
+                let c_hi_other = 0u64
+                for rr in 0u64..rows {
+                    if rr != r && states[rr][c] != .Open {
+                        c_lo_other = c_lo_other + lo[rr][c]
+                        c_hi_other = c_hi_other + hi[rr][c]
+                    }
+                }
+                let new_lo = lo[r][c]
+                let new_hi = hi[r][c]
+                if row_rem[r] > r_hi_other {
+                    let cand = row_rem[r] - r_hi_other
+                    if cand > new_lo {
+                        new_lo = cand
+                    }
+                }
+                if col_rem[c] > c_hi_other {
+                    let cand = col_rem[c] - c_hi_other
+                    if cand > new_lo {
+                        new_lo = cand
+                    }
+                }
+                if row_rem[r] >= r_lo_other {
+                    let cand = row_rem[r] - r_lo_other
+                    if cand < new_hi {
+                        new_hi = cand
+                    }
+                }
+                if col_rem[c] >= c_lo_other {
+                    let cand = col_rem[c] - c_lo_other
+                    if cand < new_hi {
+                        new_hi = cand
+                    }
+                }
+                if new_lo != lo[r][c] || new_hi != hi[r][c] {
+                    lo[r][c] = new_lo
+                    hi[r][c] = new_hi
+                    changed = true
+                }
+            }
+        }
+    }
+
+    let _ = row_totals
+    let _ = col_totals
+
+    let findings: Vec<LeakFinding> = []
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            let st = states[r][c]
+            if st == .Open {
+                continue
+            }
+            let l = lo[r][c]
+            let h = hi[r][c]
+            let exact = l == h
+            let narrowed = l > 0u64 && h <= k
+            if exact || (st == .Primary && narrowed) || narrowed {
+                findings.push(LeakFinding {
+                    row: r,
+                    col: c,
+                    state: st,
+                    lower_bound: l,
+                    upper_bound: h,
+                    exact_leak: exact,
+                    narrowed_into_small_cell: narrowed,
+                })
+            }
+        }
+    }
+
+    AuditReport {
+        clean: findings.is_empty(),
+        leak_count: findings.len(),
+        findings: findings,
+        lower_bounds: lo,
+        upper_bounds: hi,
+    }
+}
+
+/// Apply primary `(0, k]` small-cell suppression plus secondary complementary suppression
+/// on a 2D contingency table with published row and column marginals.
+/// Guarantees every row/column with a suppressed cell has protection partners and runs
+/// `audit_back_calculation` iteratively to eliminate exact or `(0, k]`-narrowed leaks.
+pub fn suppress_table(counts: [Vec<u64>], k: u64) -> SuppressionResult fails { SdcError } {
+    let (rows, cols) = validate_table(counts)?
+    let (row_totals, col_totals, grand) = compute_marginals(counts, rows, cols)
+
+    let states: Vec<Vec<CellState>> = []
+    let primary_count = 0u64
+    for r in 0u64..rows {
+        let sr: Vec<CellState> = []
+        for c in 0u64..cols {
+            let v = counts[r][c]
+            if v > 0u64 && v <= k {
+                sr.push(.Primary)
+                primary_count = primary_count + 1u64
+            } else {
+                sr.push(.Open)
+            }
+        }
+        states.push(sr)
+    }
+
+    let secondary_count = 0u64
+    let audit = audit_back_calculation(counts, states.view_of(), k)?
+
+    // Secondary complementary suppression loop:
+    // Prefer partner cells forming 2x2 rectangles with leaky rows/cols and smallest value > k (or 0 if needed).
+    let round = 0u64
+    let max_rounds = rows * cols + 4u64
+    while (!audit.clean || has_singleton_row_or_col(states.view_of(), rows, cols)) && round < max_rounds {
+        round = round + 1u64
+        let pick_opt = choose_secondary_partner(counts, states.view_of(), audit.findings.view_of(), k, rows, cols)
+        if pick_opt is .Some((pr, pc)) {
+            states[pr][pc] = .Secondary
+            secondary_count = secondary_count + 1u64
+            audit = audit_back_calculation(counts, states.view_of(), k)?
+        } else {
+            break
+        }
+    }
+
+    let copied_counts: Vec<Vec<u64>> = []
+    for r in 0u64..rows {
+        copied_counts.push(counts[r].clone())
+    }
+
+    SuppressionResult {
+        rows: rows,
+        cols: cols,
+        k: k,
+        counts: copied_counts,
+        row_totals: row_totals,
+        col_totals: col_totals,
+        grand_total: grand,
+        states: states,
+        primary_count: primary_count,
+        secondary_count: secondary_count,
+        audit: audit,
+    }
+}
+
+priv fn has_singleton_row_or_col(states: [Vec<CellState>], rows: u64, cols: u64) -> bool {
+    for r in 0u64..rows {
+        let cnt = 0u64
+        for c in 0u64..cols {
+            if states[r][c] != .Open {
+                cnt = cnt + 1u64
+            }
+        }
+        if cnt == 1u64 && cols > 1u64 {
+            return true
+        }
+    }
+    for c in 0u64..cols {
+        let cnt = 0u64
+        for r in 0u64..rows {
+            if states[r][c] != .Open {
+                cnt = cnt + 1u64
+            }
+        }
+        if cnt == 1u64 && rows > 1u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn choose_secondary_partner(
+    counts: [Vec<u64>],
+    states: [Vec<CellState>],
+    findings: [LeakFinding],
+    k: u64,
+    rows: u64,
+    cols: u64,
+) -> Option<(u64, u64)> {
+    // Track which rows/cols need another suppressed cell.
+    let row_supp = Vec.filled(rows, 0u64)
+    let col_supp = Vec.filled(cols, 0u64)
+    let row_leaky = Vec.filled(rows, false)
+    let col_leaky = Vec.filled(cols, false)
+
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            if states[r][c] != .Open {
+                row_supp[r] = row_supp[r] + 1u64
+                col_supp[c] = col_supp[c] + 1u64
+            }
+        }
+    }
+    for i in 0u64..findings.len() {
+        row_leaky[findings[i].row] = true
+        col_leaky[findings[i].col] = true
+    }
+
+    let best_found = false
+    let best_r = 0u64
+    let best_c = 0u64
+    let best_score: i64 = std.i64.MAX
+
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            if states[r][c] != .Open {
+                continue
+            }
+            let r_needs = (row_supp[r] == 1u64 && cols > 1u64) || row_leaky[r]
+            let c_needs = (col_supp[c] == 1u64 && rows > 1u64) || col_leaky[c]
+            if !r_needs && !c_needs {
+                continue
+            }
+            let v = counts[r][c]
+            // Scoring prefers:
+            // 1. Cells solving BOTH a row and column need (completes 2x2 rectangle).
+            // 2. Non-zero cells > k over zero cells (keeps zero cells when possible, avoids narrow [0, k] sums).
+            // 3. Smallest cell value to minimize information loss.
+            let tier: i64 = if r_needs && c_needs {
+                0i64
+            } else {
+                1000000000i64
+            }
+            let zero_pen: i64 = if v == 0u64 { 10000000i64 } else { 0i64 }
+            let val_cost: i64 = if v > 1000000i64.to_u64() { 1000000i64 } else { v.to_i64() }
+            let score = tier + zero_pen + val_cost
+            if !best_found || score < best_score {
+                best_found = true
+                best_r = r
+                best_c = c
+                best_score = score
+            }
+        }
+    }
+
+    if best_found {
+        return .Some((best_r, best_c))
+    }
+
+    // Fallback: if a leak remains (e.g. row/col already has >= 2 suppressed cells), suppress any open cell
+    // in a leaky row or column to widen the feasible interval.
+    for i in 0u64..findings.len() {
+        let fr = findings[i].row
+        let fc = findings[i].col
+        for c in 0u64..cols {
+            if states[fr][c] == .Open {
+                return .Some((fr, c))
+            }
+        }
+        for r in 0u64..rows {
+            if states[r][fc] == .Open {
+                return .Some((r, fc))
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// JSON API (Zero Host Capabilities)
+// ============================================================================
+
+priv fn write_error_json(mut w: std.json.Writer, msg: str) {
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("module", "blood_sdc")
+    w.field_str("error", msg)
+    w.end_object()
+}
+
+/// Process a JSON request into UTF-8 JSON bytes describing suppression, leak audit,
+/// concentration checks, and linear `EpsilonBudget` DP spend results.
+pub fn suppress_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
+    let w = std.json.Writer.with_capacity(1024u64)
+    let val = std.json.Value.parse_bytes(input) catch {
+        std.json.Bad { .. } => {
+            write_error_json(mut w, "invalid UTF-8 JSON input")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+    if !val.is_object() {
+        write_error_json(mut w, "expected JSON object")
+        out.push_bytes(w.view_of())
+        return ()
+    }
+
+    let k: u64 = match val.get_view("k") {
+        .Some(v) => {
+            if v.as_u64() is .Some(num) {
+                num
+            } else {
+                write_error_json(mut w, "'k' must be a non-negative integer")
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+        .None => DEFAULT_SMALL_CELL_K
+    }
+    let audit_only: bool = match val.get_view("audit_only") {
+        .Some(v) => {
+            if v.as_bool() is .Some(b) {
+                b
+            } else {
+                write_error_json(mut w, "'audit_only' must be a boolean")
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+        .None => false
+    }
+
+    let table_opt = val.get_view("table")
+    let table: Vec<Vec<u64>> = []
+    if table_opt is .Some(tv) {
+        if !tv.is_array() {
+            write_error_json(mut w, "'table' must be a 2D array of non-negative integers")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+        for r in 0u64..tv.len() {
+            let rv_opt = tv.at_view(r)
+            let row: Vec<u64> = []
+            if rv_opt is .Some(rv) {
+                if !rv.is_array() {
+                    write_error_json(mut w, "each row in 'table' must be an array")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+                for c in 0u64..rv.len() {
+                    let cv_opt = rv.at_view(c)
+                    if cv_opt is .Some(cv) {
+                        if cv.as_u64() is .Some(num) {
+                            row.push(num)
+                        } else {
+                            write_error_json(mut w, "table cells must be non-negative integers")
+                            out.push_bytes(w.view_of())
+                            return ()
+                        }
+                    }
+                }
+            }
+            table.push(row)
+        }
+    } else {
+        write_error_json(mut w, "missing required field 'table'")
+        out.push_bytes(w.view_of())
+        return ()
+    }
+
+    let (rows, cols) = validate_table(table.view_of()) catch {
+        e => {
+            write_error_json(mut w, std.text.show(e))
+            out.push_bytes(w.view_of())
+            return ()
+        }
+    }
+
+    let res: SuppressionResult = if audit_only {
+        let states: Vec<Vec<CellState>> = []
+        let primary_count = 0u64
+        let secondary_count = 0u64
+        let mask_opt = val.get_view("suppressed_mask")
+        if mask_opt is .Some(mv) {
+            if !mv.is_array() || mv.len() != rows {
+                write_error_json(mut w, "'suppressed_mask' must match table dimensions")
+                out.push_bytes(w.view_of())
+                return ()
+            }
+            for mr_i in 0u64..rows {
+                if mv.at_view(mr_i) is .Some(mr) {
+                    if !mr.is_array() || mr.len() != cols {
+                        write_error_json(mut w, "'suppressed_mask' rows must match table column count")
+                        out.push_bytes(w.view_of())
+                        return ()
+                    }
+                    for mc_i in 0u64..cols {
+                        if mr.at_view(mc_i) is .Some(mc) {
+                            if mc.as_bool().is_none() {
+                                write_error_json(mut w, "'suppressed_mask' entries must be booleans")
+                                out.push_bytes(w.view_of())
+                                return ()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for r in 0u64..rows {
+            let sr: Vec<CellState> = []
+            for c in 0u64..cols {
+                let is_supp = false
+                if mask_opt is .Some(mv) {
+                    if mv.at_view(r) is .Some(mr) {
+                        if mr.at_view(c) is .Some(mc) {
+                            is_supp = mc.as_bool() ?? false
+                        }
+                    }
+                }
+                if is_supp {
+                    if table[r][c] > 0u64 && table[r][c] <= k {
+                        sr.push(.Primary)
+                        primary_count = primary_count + 1u64
+                    } else {
+                        sr.push(.Secondary)
+                        secondary_count = secondary_count + 1u64
+                    }
+                } else {
+                    sr.push(.Open)
+                }
+            }
+            states.push(sr)
+        }
+        let audit = audit_back_calculation(table.view_of(), states.view_of(), k) catch {
+            e => {
+                write_error_json(mut w, std.text.show(e))
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+        let (rt, ct, gt) = compute_marginals(table.view_of(), rows, cols)
+        SuppressionResult {
+            rows: rows,
+            cols: cols,
+            k: k,
+            counts: table,
+            row_totals: rt,
+            col_totals: ct,
+            grand_total: gt,
+            states: states,
+            primary_count: primary_count,
+            secondary_count: secondary_count,
+            audit: audit,
+        }
+    } else {
+        suppress_table(table.view_of(), k) catch {
+            e => {
+                write_error_json(mut w, std.text.show(e))
+                out.push_bytes(w.view_of())
+                return ()
+            }
+        }
+    }
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("module", "blood_sdc")
+    w.field_u64("rows", res.rows)
+    w.field_u64("cols", res.cols)
+    w.field_u64("k", res.k)
+    w.field_u64("primaryCount", res.primary_count)
+    w.field_u64("secondaryCount", res.secondary_count)
+    w.field_u64("grandTotal", res.grand_total)
+    w.field_bool("auditClean", res.audit.clean)
+    w.field_u64("leakCount", res.audit.leak_count)
+
+    w.key("rowTotals")
+    w.begin_array()
+    for r in 0u64..res.rows {
+        w.u64(res.row_totals[r])
+    }
+    w.end_array()
+
+    w.key("colTotals")
+    w.begin_array()
+    for c in 0u64..res.cols {
+        w.u64(res.col_totals[c])
+    }
+    w.end_array()
+
+    w.key("maskedTable")
+    w.begin_array()
+    for r in 0u64..res.rows {
+        w.begin_array()
+        for c in 0u64..res.cols {
+            match res.states[r][c] {
+                .Open => w.u64(res.counts[r][c])
+                .Primary => w.str("*")
+                .Secondary => w.str("**")
+            }
+        }
+        w.end_array()
+    }
+    w.end_array()
+
+    w.key("bounds")
+    w.begin_array()
+    for r in 0u64..res.rows {
+        w.begin_array()
+        for c in 0u64..res.cols {
+            w.begin_array()
+            w.u64(res.audit.lower_bounds[r][c])
+            w.u64(res.audit.upper_bounds[r][c])
+            w.end_array()
+        }
+        w.end_array()
+    }
+    w.end_array()
+
+    w.key("leaks")
+    w.begin_array()
+    for i in 0u64..res.audit.findings.len() {
+        let f = res.audit.findings[i]
+        w.begin_object()
+        w.field_u64("row", f.row)
+        w.field_u64("col", f.col)
+        w.field_u64("lower", f.lower_bound)
+        w.field_u64("upper", f.upper_bound)
+        w.field_bool("exact", f.exact_leak)
+        w.field_bool("narrowedSmallCell", f.narrowed_into_small_cell)
+        w.end_object()
+    }
+    w.end_array()
+
+    // Optional concentration rule checks (n,k)-dominance & p%-rule.
+    if val.get_view("contributors") is .Some(cv) {
+        if !cv.is_array() {
+            write_error_json(mut w, "'contributors' must be an array of numbers")
+            out.push_bytes(w.view_of())
+            return ()
+        }
+        let contribs: Vec<f64> = []
+        for i in 0u64..cv.len() {
+            if cv.at_view(i) is .Some(item) {
+                if item.as_f64() is .Some(x) {
+                    contribs.push(x)
+                } else {
+                    write_error_json(mut w, "'contributors' entries must be numeric")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+        }
+        let dom_n: u64 = match val.get_view("dominance_n") {
+            .Some(v) => {
+                if v.as_u64() is .Some(n) { n } else {
+                    write_error_json(mut w, "'dominance_n' must be a positive integer")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+            .None => 1u64
+        }
+        let dom_k: f64 = match val.get_view("dominance_pct") {
+            .Some(v) => {
+                if v.as_f64() is .Some(x) { x } else {
+                    write_error_json(mut w, "'dominance_pct' must be numeric")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+            .None => 80.0
+        }
+        let p_val: f64 = match val.get_view("p_rule") {
+            .Some(v) => {
+                if v.as_f64() is .Some(x) { x } else {
+                    write_error_json(mut w, "'p_rule' must be numeric")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+            }
+            .None => 20.0
+        }
+        w.key("concentration")
+        w.begin_object()
+        let d_ok = try check_nk_dominance(contribs.view_of(), dom_n, dom_k)
+        match d_ok {
+            .Ok(d) => {
+                w.field_bool("dominanceSensitive", d.sensitive)
+                w.field_f64("dominanceTopSharePct", d.top_n_share_pct_milli.to_f64() / 1000.0)
+            }
+            .Err(e) => w.field_str("dominanceError", std.text.show(e))
+        }
+        let p_ok = try check_p_rule(contribs.view_of(), p_val)
+        match p_ok {
+            .Ok(p) => {
+                w.field_bool("pRuleSensitive", p.sensitive)
+                w.field_f64("pRuleLargest", p.largest)
+                w.field_f64("pRuleRemainder", p.remainder)
+                w.field_f64("pRuleThreshold", p.threshold)
+            }
+            .Err(e) => w.field_str("pRuleError", std.text.show(e))
+        }
+        w.end_object()
+    }
+
+    // Optional linear EpsilonBudget differential privacy release demonstration.
+    if val.get_view("epsilon") is .Some(eps_v) {
+        let total_eps = eps_v.as_f64() ?? 0.0
+        let spend_ok = true
+        let spend_err = ""
+        let spend_eps = total_eps
+        if val.get_view("spend_epsilon") is .Some(v) {
+            if v.as_f64() is .Some(x) {
+                spend_eps = x
+            } else {
+                spend_ok = false
+                spend_err = "'spend_epsilon' must be numeric"
+            }
+        }
+        let sens = 1.0
+        if spend_ok {
+            if val.get_view("sensitivity") is .Some(v) {
+                if v.as_f64() is .Some(x) {
+                    sens = x
+                } else {
+                    spend_ok = false
+                    spend_err = "'sensitivity' must be numeric"
+                }
+            }
+        }
+        let seed = 42u64
+        if spend_ok {
+            if val.get_view("seed") is .Some(v) {
+                if v.as_u64() is .Some(s) {
+                    seed = s
+                } else {
+                    spend_ok = false
+                    spend_err = "'seed' must be a non-negative integer"
+                }
+            }
+        }
+        w.key("dpBudget")
+        w.begin_object()
+        if !spend_ok {
+            w.field_bool("accepted", false)
+            w.field_str("error", spend_err)
+        } else {
+            match budget_new(total_eps) {
+                .Ok(b0) => {
+                    match budget_spend(move b0, spend_eps, res.grand_total.to_f64(), sens, seed) {
+                        .Spent { noisy_value, noise, scale, receipt, remainder } => {
+                            let _ = budget_exhaust(move remainder)
+                            w.field_bool("accepted", true)
+                            w.field_f64("epsilonTotal", total_eps)
+                            w.field_f64("epsilonSpent", spend_eps)
+                            w.field_f64("epsilonRemaining", receipt.remaining_milli.to_f64() / 1000.0)
+                            w.field_f64("laplaceScale", scale)
+                            w.field_f64("noise", noise)
+                            w.field_f64("trueGrandTotal", res.grand_total.to_f64())
+                            w.field_f64("noisyGrandTotal", noisy_value)
+                        }
+                        .Rejected { returned, error } => {
+                            let _ = budget_exhaust(move returned)
+                            w.field_bool("accepted", false)
+                            w.field_str("error", std.text.show(error))
+                        }
+                    }
+                }
+                .Err(e) => {
+                    w.field_bool("accepted", false)
+                    w.field_str("error", std.text.show(e))
+                }
+            }
+        }
+        w.end_object()
+    }
+
+    w.end_object()
+    out.push_bytes(w.view_of())
+}

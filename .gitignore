@@ -1,0 +1,13 @@
+*.wasm
+.blood-db/
+bench/*_blood*
+_site/
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
