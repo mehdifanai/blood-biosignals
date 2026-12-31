@@ -101,3 +101,106 @@ test "extreme i64 min and max baselines decode without overflow trap" {
     assert std.f64.is_finite(max_phys[0u64])
     assert max_phys[0u64] < 0.0
 }
+
+test "header without explicit baseline defaults to adc_zero and matches previewMv" {
+    // 40 synthetic Format-212 samples: [995, 1024 x19, 1224, 924, 1024 x18]
+    let b64 = "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA"
+    let implicit_hea = "100 1 360 40\\n100.dat 212 200 11 1024 995 -22131 0 MLII\\n"
+    let explicit_hea = "100 1 360 40\\n100.dat 212 200(1024)/mV 11 1024 995 -22131 0 MLII\\n"
+    let zero_override_hea = "100 1 360 40\\n100.dat 212 200(0)/mV 11 1024 995 -22131 0 MLII\\n"
+
+    let out_imp = std.bytes.Bytes.with_capacity(1024u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"hea\":\"$implicit_hea\",\"dat_b64\":\"$b64\"}").view_of(), mut out_imp)
+    let out_exp = std.bytes.Bytes.with_capacity(1024u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"hea\":\"$explicit_hea\",\"dat_b64\":\"$b64\"}").view_of(), mut out_exp)
+    let imp_str = out_imp.to_str()?
+    let exp_str = out_exp.to_str()?
+    assert imp_str.contains("\"ok\":true")
+    assert imp_str == exp_str
+
+    let imp_hdr = parse_header("100 1 360 40\n100.dat 212 200 11 1024 995 -22131 0 MLII\n")?
+    assert imp_hdr.signals[0u64].baseline == 1024i64
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?
+    let phys = decode_channel_physical(imp_hdr, raw.view_of(), 0u64)?
+    assert std.f64.abs(phys[0u64] - (-0.145)) < 1e-12
+    assert std.f64.abs(phys[20u64] - 1.0) < 1e-12
+    assert std.f64.abs(phys[21u64] - (-0.5)) < 1e-12
+
+    // Explicit (0) must override adc_zero=1024.
+    let z_hdr = parse_header("100 1 360 40\n100.dat 212 200(0)/mV 11 1024 995 -22131 0 MLII\n")?
+    assert z_hdr.signals[0u64].baseline == 0i64
+    let out_z = std.bytes.Bytes.with_capacity(1024u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"hea\":\"$zero_override_hea\",\"dat_b64\":\"$b64\"}").view_of(), mut out_z)
+    let z_str = out_z.to_str()?
+    assert z_str.contains("\"ok\":true")
+    assert z_str != imp_str
+
+    // Missing adc_zero token defaults to 0; negative adc_zero is preserved; gain/units with no baseline falls back to adc_zero.
+    let no_z = parse_header("nz 1 250 1\nnz.dat 16 200/mV 12\n")?
+    assert no_z.signals[0u64].baseline == 0i64
+    let neg_z = parse_header("ng 1 250 1\nng.dat 16 200/mV 12 -512\n")?
+    assert neg_z.signals[0u64].baseline == -512i64
+}
+
+test "header rejects malformed baseline and adc_zero strings" {
+    assert (try parse_header("m 1 250 1\nm.dat 212 200(abc)/mV 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200()/mV 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200(1024 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200(1024)extra/mV 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200)1024(/mV 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200)/mV 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200)1024/mV 11 1024\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200 11 abc\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("m 1 250 1\nm.dat 212 200 11 99999999999999999999\n")) is .Err(.InvalidHeader { .. })
+}
+
+test "parse_header and analyze_ecg reject implausible or non-finite fs" {
+    assert (try parse_header("f 1 1e21 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("f 1 1e100 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("f 1 1000000.1 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("f 1 inf 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("f 1 NaN 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("f 1 0 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    assert (try parse_header("f 1 -250 40\nf.dat 16 200/mV\n")) is .Err(.InvalidHeader { .. })
+    let ok_max = parse_header("f 1 1000000 40\nf.dat 16 200/mV\n")?
+    assert ok_max.fs_hz == 1000000.0
+
+    let sig: Vec<f64> = Vec.filled(40u64, 0.0)
+    assert (try analyze_ecg(sig.view_of(), 1e21)) is .Err(.InvalidParameter { .. })
+    assert (try analyze_ecg(sig.view_of(), 1e100)) is .Err(.InvalidParameter { .. })
+    assert (try analyze_ecg(sig.view_of(), 1000000.1)) is .Err(.InvalidParameter { .. })
+    assert (try analyze_ecg(sig.view_of(), std.f64.INFINITY)) is .Err(.InvalidParameter { .. })
+    assert (try analyze_ecg(sig.view_of(), std.f64.NAN)) is .Err(.InvalidParameter { .. })
+    assert (try analyze_ecg(sig.view_of(), 19.9)) is .Err(.InvalidParameter { .. })
+    let _ok_ecg = analyze_ecg(sig.view_of(), 1000000.0)?
+
+    let b64 = "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA"
+    let out1 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"hea\":\"f 1 1e21 40\\nf.dat 212 200 11 1024\\n\",\"dat_b64\":\"$b64\"}").view_of(), mut out1)
+    assert out1.to_str()?.contains("\"ok\":false")
+    let out2 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"hea\":\"f 1 1e100 40\\nf.dat 212 200 11 1024\\n\",\"dat_b64\":\"$b64\"}").view_of(), mut out2)
+    assert out2.to_str()?.contains("\"ok\":false")
+
+    // generate_synthetic_ecg and preset="synth_ecg" reject implausible fs, overflowing products, and NaN bpm.
+    assert (try generate_synthetic_ecg(1000001u64, 2u64, 72.0, 212u64)) is .Err(.InvalidParameter { .. })
+    assert (try generate_synthetic_ecg(std.u64.MAX, 2u64, 72.0, 212u64)) is .Err(.InvalidParameter { .. })
+    assert (try generate_synthetic_ecg(250u64, std.u64.MAX, 72.0, 212u64)) is .Err(.InvalidParameter { .. })
+    assert (try generate_synthetic_ecg(500000u64, 2u64, 72.0, 212u64)) is .Err(.InvalidParameter { .. })
+    assert (try generate_synthetic_ecg(250u64, 2u64, std.f64.NAN, 212u64)) is .Err(.InvalidParameter { .. })
+    let out3 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_ecg\",\"fs\":1e21,\"duration_sec\":2}").view_of(), mut out3)
+    assert out3.to_str()?.contains("\"ok\":false")
+    let out4 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_ecg\",\"fs\":18446744073709551615,\"duration_sec\":2}").view_of(), mut out4)
+    assert out4.to_str()?.contains("\"ok\":false")
+    let out5 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_ecg\",\"fs\":250,\"duration_sec\":18446744073709551615}").view_of(), mut out5)
+    assert out5.to_str()?.contains("\"ok\":false")
+    let out6 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_ecg\",\"fs\":10000000,\"duration_sec\":2}").view_of(), mut out6)
+    assert out6.to_str()?.contains("\"ok\":false")
+    let out7 = std.bytes.Bytes.with_capacity(256u64)
+    analyze_json_bytes_into(std.bytes.of_str("{\"preset\":\"synth_ecg\",\"fs\":250.5,\"duration_sec\":2}").view_of(), mut out7)
+    assert out7.to_str()?.contains("\"ok\":false")
+}

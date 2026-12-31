@@ -6,7 +6,7 @@
   <img src="docs/assets/logo-dark.svg" alt="blood-biosignals" width="440" />
 </picture>
 
-A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package workspace shipping **six zero-capability (`caps: []`)** biosignal, neuroimaging, motion-capture, biostatistics, and statistical disclosure control packages — compiled to a single **`0`-import WebAssembly module (`119.7 KiB` Brotli, `6` C-ABI exports)** and a native CLI with zero `std.os.Libc` dependencies.
+A pure-[Blood](https://blood-lang.org) (`v0.0.28`) multi-package workspace shipping **six zero-capability (`caps: []`)** biosignal, neuroimaging, motion-capture, biostatistics, and statistical disclosure control packages — compiled to a single **`0`-import WebAssembly module (`119.9 KiB` Brotli, `6` C-ABI exports)** and a native CLI with zero `std.os.Libc` dependencies.
 
 [Live WASM Studio](https://mehdifanai.github.io/blood-biosignals/) · [Packages](#packages) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
@@ -49,7 +49,7 @@ Workspace siblings:
 
 Measured on `Windows x64` (Blood `v0.0.28`, Node.js `v24.24.0`, Python `3.15.3`, `1,000` iterations, synthetic payloads). Full details and scripts live in [bench/README.md](bench/README.md).
 
-- **Zero-import WASM size:** `321,189 B` raw (`313.7 KiB`) · `148,410 B` gzip (`144.9 KiB`) · **`122,579 B` Brotli (`119.7 KiB`)** across all 6 packages (`35/35` `verify_wasm.mjs` checks passed).
+- **Zero-import WASM size:** `322,475 B` raw (`314.9 KiB`) · `148,738 B` gzip (`145.3 KiB`) · **`122,780 B` Brotli (`119.9 KiB`)** across all 6 packages (`39/39` `verify_wasm.mjs` checks passed).
 - **Numerical parity (`bench/peer_py.py`):** **`0.0` max absolute delta** across `fisher_exact`, `cmh_rbg`, `wilson_ci`, `clopper_pearson_ci`, `km_logrank`, `meta_reml`, and `e_value` vs independent pure-Python reference math.
 
 | Workload | Blood WASM (`0` imports) | Node.js `v24.24.0` (V8 JIT) | Python `3.15.3` (stdlib) | Native CLI Cold Start |
@@ -64,7 +64,7 @@ Measured on `Windows x64` (Blood `v0.0.28`, Node.js `v24.24.0`, Python `3.15.3`,
 ## Quick Start
 
 ```bash
-# 1. Check, lint, and run all 38 unit + pkg/verify property tests
+# 1. Check, lint, and run all 41 unit + pkg/verify property tests
 blood --db .blood-db check --all-errors
 blood --db .blood-db lint
 blood --db .blood-db test --release

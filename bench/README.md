@@ -14,10 +14,10 @@ node bench/verify_wasm.mjs .blood-db/blood_biosignals.wasm
 | --- | ---: |
 | Host Imports | **`0`** |
 | C-ABI Exports | **`6`** (`sdc_suppress`, `biostat_compute`, `bids_validate`, `wfdb_analyze`, `xdf_inspect`, `c3d_analyze`) |
-| Raw `.wasm` | `321,189 B` (`313.7 KiB`) |
-| Gzip (`level 9`) | `148,410 B` (`144.9 KiB`) |
-| Brotli | **`122,579 B` (`119.7 KiB`)** |
-| Verification Suite | `35/35` checks passed (incl. buffer-resize, UTF-8, raw binary XDF/C3D/WFDB, overflow/malformed fail-closed checks) |
+| Raw `.wasm` | `322,475 B` (`314.9 KiB`) |
+| Gzip (`level 9`) | `148,738 B` (`145.3 KiB`) |
+| Brotli | **`122,780 B` (`119.9 KiB`)** |
+| Verification Suite | `39/39` checks passed (incl. buffer-resize, UTF-8, raw binary XDF/C3D/WFDB, Record-100 `adc_zero` baseline fallback, and overflow/malformed/implausible-`fs` + synthetic-ECG bounds fail-closed checks) |
 
 ## Throughput & Cold-Start Latency (`1,000` iterations)
 

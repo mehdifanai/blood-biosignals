@@ -1,6 +1,9 @@
 namespace blood_wfdb
 
 pub const VERSION: str = "0.1.0"
+priv const MAX_FS_HZ: f64 = 1000000.0
+priv const MAX_FS_HZ_U64: u64 = 1000000u64
+priv const MAX_SYNTH_SAMPLES: u64 = 500000u64
 
 /// Typed error taxonomy for WFDB header, signal, and annotation decoding.
 @derive(Show, Eq)
@@ -66,7 +69,7 @@ pub struct EcgAnalysis {
 // 1. `.hea` Header Parser
 // ============================================================================
 
-priv fn parse_gain_baseline_units(tok: str) -> (f64, i64, str) fails { WfdbError } {
+priv fn parse_gain_baseline_units(tok: str, default_baseline: i64) -> (f64, i64, str) fails { WfdbError } {
     // Pattern: gain[(baseline)][/units]
     let units = "mV"
     let base_part = tok.clone()
@@ -74,17 +77,22 @@ priv fn parse_gain_baseline_units(tok: str) -> (f64, i64, str) fails { WfdbError
         units = tok[idx + 1u64..tok.len()].clone()
         base_part = tok[0u64..idx].clone()
     }
-    let baseline: i64 = 0i64
+    let baseline: i64 = default_baseline
     let gain_part = base_part.clone()
     if (try base_part.find("(")) is .Ok(lp) {
-        let rp = base_part.find(")") catch { NotFound { .. } => base_part.len() }
-        if rp > lp + 1u64 {
-            baseline = std.num.parse_i64(base_part[lp + 1u64..rp]) catch {
-                std.Malformed { .. } => 0i64
-                std.Overflow { .. } => fail .InvalidHeader { detail: "baseline overflow in signal line" }
-            }
+        let rp = base_part.find(")") catch {
+            NotFound { .. } => fail .InvalidHeader { detail: "unclosed baseline parenthesis in signal line" }
+        }
+        if rp <= lp + 1u64 || rp + 1u64 != base_part.len() {
+            fail .InvalidHeader { detail: "invalid baseline in signal line" }
+        }
+        baseline = std.num.parse_i64(base_part[lp + 1u64..rp]) catch {
+            std.Malformed { .. } => fail .InvalidHeader { detail: "invalid baseline in signal line" }
+            std.Overflow { .. } => fail .InvalidHeader { detail: "baseline overflow in signal line" }
         }
         gain_part = base_part[0u64..lp].clone()
+    } else if (try base_part.find(")")) is .Ok(_) {
+        fail .InvalidHeader { detail: "invalid baseline in signal line" }
     }
     let gain = std.num.parse_f64(gain_part) catch { std.Malformed { .. } => 200.0 }
     if !std.f64.is_finite(gain) || gain <= 0.0 {
@@ -126,8 +134,8 @@ pub fn parse_header(text: str) -> WfdbHeader fails { WfdbError } {
         let parsed_fs = std.num.parse_f64(fsub) catch {
             _ => fail .InvalidHeader { detail: "invalid sampling frequency in header" }
         }
-        if !std.f64.is_finite(parsed_fs) || parsed_fs <= 0.0 {
-            fail .InvalidHeader { detail: "sampling frequency must be finite and > 0" }
+        if !std.f64.is_finite(parsed_fs) || parsed_fs <= 0.0 || parsed_fs > MAX_FS_HZ {
+            fail .InvalidHeader { detail: "sampling frequency must be finite and in (0, 1000000]" }
         }
         fs_hz = parsed_fs
     }
@@ -161,10 +169,18 @@ pub fn parse_header(text: str) -> WfdbHeader fails { WfdbError } {
         let fmt_num = std.num.parse_u64(fmt_tok[0u64..end_idx]) catch {
             _ => fail .InvalidHeader { detail: "invalid format code in signal line" }
         }
-        let (gain, baseline, units): (f64, i64, str) = if toks.len() >= 3u64 {
-            parse_gain_baseline_units(toks[2u64])?
+        let default_baseline: i64 = if toks.len() >= 5u64 {
+            std.num.parse_i64(toks[4u64]) catch {
+                std.Malformed { .. } => fail .InvalidHeader { detail: "invalid adc_zero in signal line" }
+                std.Overflow { .. } => fail .InvalidHeader { detail: "adc_zero overflow in signal line" }
+            }
         } else {
-            (200.0f64, 0i64, "mV")
+            0i64
+        }
+        let (gain, baseline, units): (f64, i64, str) = if toks.len() >= 3u64 {
+            parse_gain_baseline_units(toks[2u64], default_baseline)?
+        } else {
+            (200.0f64, default_baseline, "mV")
         }
         let desc = if toks.len() >= 9u64 { toks[8u64].clone() } else { "CH${s}" }
         signals.push(WfdbSignalSpec {
@@ -464,8 +480,8 @@ pub fn decode_annotations(raw: [u8]) -> Vec<WfdbAnnotation> {
 
 /// Detect QRS R-peak sample indices and compute time-domain HRV metrics.
 pub fn analyze_ecg(samples: [f64], fs_hz: f64) -> EcgAnalysis fails { WfdbError } {
-    if !std.f64.is_finite(fs_hz) || fs_hz < 20.0 {
-        fail .InvalidParameter { detail: "sampling frequency fs_hz must be finite and >= 20" }
+    if !std.f64.is_finite(fs_hz) || fs_hz < 20.0 || fs_hz > MAX_FS_HZ {
+        fail .InvalidParameter { detail: "sampling frequency fs_hz must be finite and in [20, 1000000]" }
     }
     let n = samples.len()
     if n < 32u64 {
@@ -622,8 +638,8 @@ pub fn generate_synthetic_ecg(
     bpm: f64,
     format: u64,
 ) -> (str, Vec<u8>, Vec<i16>) fails { WfdbError } {
-    if fs_hz < 50u64 || duration_sec < 2u64 || bpm < 30.0 || bpm > 200.0 {
-        fail .InvalidParameter { detail: "synthetic ECG expects fs>=50, dur>=2s, bpm in 30..=200" }
+    if fs_hz < 50u64 || fs_hz > MAX_FS_HZ_U64 || duration_sec < 2u64 || duration_sec > 3600u64 || fs_hz > (MAX_SYNTH_SAMPLES / duration_sec) || !std.f64.is_finite(bpm) || bpm < 30.0 || bpm > 200.0 {
+        fail .InvalidParameter { detail: "synthetic ECG expects fs in 50..=1000000, dur in 2..=3600s, samples<=500000, bpm in 30..=200" }
     }
     let n = fs_hz * duration_sec
     let period = 60.0 / bpm
@@ -705,8 +721,30 @@ pub fn analyze_json_bytes_into(input: [u8], mut out: std.bytes.Bytes) {
     }
 
     if preset == "synth_ecg" {
-        let fs = match val.get_view("fs") { .Some(v) => v.as_u64() ?? 250u64, .None => 250u64 }
-        let dur = match val.get_view("duration_sec") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
+        let fs = match val.get_view("fs") {
+            .Some(v) => {
+                let fx = v.as_f64() ?? -1.0
+                if !std.f64.is_finite(fx) || fx < 50.0 || fx > MAX_FS_HZ || fx.to_u64().to_f64() != fx {
+                    write_err(mut w, "sampling frequency fs must be an integer in [50, 1000000]")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+                fx.to_u64()
+            }
+            .None => 250u64
+        }
+        let dur = match val.get_view("duration_sec") {
+            .Some(v) => {
+                let dx = v.as_f64() ?? -1.0
+                if !std.f64.is_finite(dx) || dx < 2.0 || dx > 3600.0 || dx.to_u64().to_f64() != dx {
+                    write_err(mut w, "duration_sec must be an integer in [2, 3600]")
+                    out.push_bytes(w.view_of())
+                    return ()
+                }
+                dx.to_u64()
+            }
+            .None => 8u64
+        }
         let bpm = match val.get_view("bpm") { .Some(v) => v.as_f64() ?? 72.0, .None => 72.0 }
         let fmt = match val.get_view("format") { .Some(v) => v.as_u64() ?? 212u64, .None => 212u64 }
         let (h, d, _) = generate_synthetic_ecg(fs, dur, bpm, fmt) catch {

@@ -168,6 +168,33 @@ const bidsNull = callJson("bids_validate", { files: { "dataset_description.json"
 const wfdbHuge = callJson("wfdb_analyze", { hea: "h 1 250 18446744073709551615\nh.dat 212 400/mV\n", dat_b64: "AAAA" });
 const wfdbBaseOvf = callJson("wfdb_analyze", { hea: "ovf 1 250 1\novf.dat 16 400(99999999999999999999)/mV\n", dat_b64: "AAAA" });
 const wfdbBaseMin = callJson("wfdb_analyze", { hea: "min 1 250 1\nmin.dat 16 400(-9223372036854775808)/mV\n", dat_b64: "AAAA" });
+const wfdbBaseMalformed = callJson("wfdb_analyze", { hea: "bad 1 250 40\nbad.dat 212 200(abc)/mV 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbBaseUnclosed = callJson("wfdb_analyze", { hea: "bad 1 250 40\nbad.dat 212 200(1024 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbBaseStrayRparen = callJson("wfdb_analyze", { hea: "bad 1 250 40\nbad.dat 212 200)/mV 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbBaseStrayRparenNum = callJson("wfdb_analyze", { hea: "bad 1 250 40\nbad.dat 212 200)1024/mV 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbFs1e21 = callJson("wfdb_analyze", { hea: "fs 1 1e21 40\nfs.dat 212 200 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbFs1e100 = callJson("wfdb_analyze", { hea: "fs 1 1e100 40\nfs.dat 212 200 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbFsOverMax = callJson("wfdb_analyze", { hea: "fs 1 1000000.1 40\nfs.dat 212 200 11 1024\n", dat_b64: "40MAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAyDScAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQAAEQA" });
+const wfdbSynthFs1e21 = callJson("wfdb_analyze", '{"preset":"synth_ecg","fs":1e21,"duration_sec":2}');
+const wfdbSynthFsU64Max = callJson("wfdb_analyze", '{"preset":"synth_ecg","fs":18446744073709551615,"duration_sec":2}');
+const wfdbSynthFs10M = callJson("wfdb_analyze", '{"preset":"synth_ecg","fs":10000000,"duration_sec":2}');
+const wfdbSynthDurU64Max = callJson("wfdb_analyze", '{"preset":"synth_ecg","fs":250,"duration_sec":18446744073709551615}');
+const wfdbSynthFsFrac = callJson("wfdb_analyze", '{"preset":"synth_ecg","fs":250.5,"duration_sec":2}');
+const wfdbSynthTooMany = callJson("wfdb_analyze", '{"preset":"synth_ecg","fs":500000,"duration_sec":1000}');
+const wfdbR100B64 = (() => {
+  const s = Array(40).fill(1024);
+  s[0] = 995; s[20] = 1224; s[21] = 924;
+  const b = [];
+  for (let p = 0; p < s.length; p += 2) {
+    const s0 = s[p] & 0x0fff;
+    const s1 = s[p + 1] & 0x0fff;
+    b.push(s0 & 0xff, ((s0 >> 8) & 0x0f) | (((s1 >> 8) & 0x0f) << 4), s1 & 0xff);
+  }
+  return Buffer.from(b).toString("base64");
+})();
+const wfdbR100Implicit = callJson("wfdb_analyze", { hea: "100 1 360 40\n100.dat 212 200 11 1024 995 -22131 0 MLII\n", dat_b64: wfdbR100B64 });
+const wfdbR100Explicit = callJson("wfdb_analyze", { hea: "100 1 360 40\n100.dat 212 200(1024)/mV 11 1024 995 -22131 0 MLII\n", dat_b64: wfdbR100B64 });
+const wfdbR100ZeroOverride = callJson("wfdb_analyze", { hea: "100 1 360 40\n100.dat 212 200(0)/mV 11 1024 995 -22131 0 MLII\n", dat_b64: wfdbR100B64 });
 const xdfEvilLen = callJson("xdf_inspect", new Uint8Array([0x58, 0x44, 0x46, 0x3a, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0]));
 const xdfEvilTag2 = callJson("xdf_inspect", new Uint8Array([0x58, 0x44, 0x46, 0x3a, 1, 4, 2, 0, 1, 0, 1, 2, 5, 0]));
 const xdfEvilStrLen = callJson("xdf_inspect", (() => {
@@ -273,6 +300,10 @@ const checks = [
   ["wfdb_multich_212_and_atr", wfdbMulti212.data.ok === true && wfdbMulti212.data.numSignals === 2 && wfdbMulti212.data.annotations?.[0]?.symbol === "N"],
   ["wfdb_huge_num_samples_no_trap", wfdbHuge.data.ok === false],
   ["wfdb_baseline_overflow_and_i64_min_no_trap", wfdbBaseOvf.data.ok === false && /baseline overflow/i.test(wfdbBaseOvf.data.error || "") && wfdbBaseMin.data.ok === false && /at least 32 samples/i.test(wfdbBaseMin.data.error || "")],
+  ["wfdb_record100_adc_zero_matches_explicit_baseline", wfdbR100Implicit.data.ok === true && wfdbR100Explicit.data.ok === true && JSON.stringify(wfdbR100Implicit.data.previewMv) === JSON.stringify(wfdbR100Explicit.data.previewMv) && Math.abs(wfdbR100Implicit.data.previewMv[0] - (-0.145)) < 1e-12 && Math.abs(wfdbR100Implicit.data.previewMv[20] - 1.0) < 1e-12 && wfdbR100ZeroOverride.data.ok === true && Math.abs(wfdbR100ZeroOverride.data.previewMv[0] - 4.975) < 1e-12],
+  ["wfdb_malformed_baseline_fails_closed", wfdbBaseMalformed.data.ok === false && /invalid baseline/i.test(wfdbBaseMalformed.data.error || "") && wfdbBaseUnclosed.data.ok === false && /unclosed baseline/i.test(wfdbBaseUnclosed.data.error || "") && wfdbBaseStrayRparen.data.ok === false && /invalid baseline/i.test(wfdbBaseStrayRparen.data.error || "") && wfdbBaseStrayRparenNum.data.ok === false && /invalid baseline/i.test(wfdbBaseStrayRparenNum.data.error || "")],
+  ["wfdb_implausible_fs_no_trap", wfdbFs1e21.data.ok === false && /sampling frequency/i.test(wfdbFs1e21.data.error || "") && wfdbFs1e100.data.ok === false && /sampling frequency/i.test(wfdbFs1e100.data.error || "") && wfdbFsOverMax.data.ok === false && /sampling frequency/i.test(wfdbFsOverMax.data.error || "")],
+  ["wfdb_synth_ecg_bad_fs_or_dur_no_trap", wfdbSynthFs1e21.data.ok === false && wfdbSynthFsU64Max.data.ok === false && wfdbSynthFs10M.data.ok === false && wfdbSynthDurU64Max.data.ok === false && wfdbSynthFsFrac.data.ok === false && wfdbSynthTooMany.data.ok === false],
   ["wfdb_bad_input_fails_closed", wfdbBad.data.ok === false],
   ["xdf_synth_lsl_despiked_monotonic", xdfOk.data.ok === true && xdfOk.data.streams?.length === 2 && xdfOk.data.streams[0].clockOutliersRemoved === 1 && xdfOk.data.streams[0].monotonicAfterSync === true],
   ["xdf_raw_all_numeric_and_b64", xdfRawOk.data.ok === true && xdfRawOk.data.streams.length === 5 && xdfB64Ok.data.ok === true && xdfRawOk.data.streams.every((s) => s.sampleCount === 2 && Math.abs(s.lastTimestamp - 10.01) < 1e-9)],
