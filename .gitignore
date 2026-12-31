@@ -1,5 +1,6 @@
 *.wasm
 .blood-db/
+.blood/
 bench/*_blood*
 _site/
 *.exe
