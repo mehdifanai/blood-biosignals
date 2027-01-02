@@ -148,3 +148,73 @@ test "meta-analysis large-scale heterogeneity is not capped at 1000 and bad json
     compute_json_bytes_into(std.bytes.of_str("{\"op\":\"binomial\",\"k\":\"oops\",\"n\":10}").view_of(), mut out)
     assert out.to_str()?.contains("\"ok\":false")
 }
+
+test "fisher exact zero-cell matches analytical hypergeometric and haldane or" {
+    let res = fisher_exact(Table2x2 { a: 0u64, b: 5u64, c: 4u64, d: 6u64 })?
+    assert res.haldane_corrected
+    assert res.total == 15u64
+    // Haldane-Anscombe (+0.5): (0.5 * 6.5) / (5.5 * 4.5) = 13 / 99
+    assert approx_eq(res.odds_ratio, 13.0 / 99.0, 1.0e-12)
+    // P(X = 0) = C(5,0)*C(10,4)/C(15,4) = 210 / 1365 = 2 / 13
+    assert approx_eq(res.p_less, 2.0 / 13.0, 1.0e-12)
+    assert approx_eq(res.p_greater, 1.0, 1.0e-12)
+    // Outcomes <= P(0)=210/1365 are X=0 (210), X=3 (100), X=4 (5): 315 / 1365 = 3 / 13
+    assert approx_eq(res.p_two_sided, 3.0 / 13.0, 1.0e-12)
+}
+
+test "cmh zero-cell stratum and empty-stratum invariance" {
+    let s1 = Table2x2 { a: 0u64, b: 8u64, c: 4u64, d: 10u64 }
+    let s2 = Table2x2 { a: 6u64, b: 4u64, c: 2u64, d: 12u64 }
+    let s_empty = Table2x2 { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+    let base: Vec<Table2x2> = [s1, s2]
+    let with_empty: Vec<Table2x2> = [s1, s_empty, s2]
+    let r1 = cmh_stratified(base.view_of(), 0.05)?
+    let r2 = cmh_stratified(with_empty.view_of(), 0.05)?
+    assert r1.strata_count == 2u64
+    assert r2.strata_count == 2u64
+    // R = 0 + 72/24 = 3.0; S = 32/22 + 8/24 = 59/33 -> OR_MH = 99 / 59
+    assert approx_eq(r1.odds_ratio, 99.0 / 59.0, 1.0e-12)
+    assert approx_eq(r1.odds_ratio, r2.odds_ratio, 1.0e-12)
+    assert approx_eq(r1.ci_lower, r2.ci_lower, 1.0e-12)
+    assert approx_eq(r1.ci_upper, r2.ci_upper, 1.0e-12)
+    assert approx_eq(r1.chi2_cc, r2.chi2_cc, 1.0e-12)
+    assert approx_eq(r1.p_value, r2.p_value, 1.0e-12)
+}
+
+test "kaplan-meier and log-rank evaluate tied events before censorings" {
+    let g0: Vec<SurvObs> = [
+        SurvObs { time: 2.0, event: true },
+        SurvObs { time: 2.0, event: false },
+        SurvObs { time: 4.0, event: true },
+        SurvObs { time: 6.0, event: false },
+    ]
+    let km = kaplan_meier(g0.view_of())?
+    assert km.total_n == 4u64
+    assert km.total_events == 2u64
+    assert km.points.len() == 2u64
+    assert km.points[0u64].n_risk == 4u64
+    assert km.points[0u64].n_events == 1u64
+    assert km.points[0u64].n_censored == 1u64
+    assert approx_eq(km.points[0u64].survival, 0.75, 1.0e-12)
+    assert approx_eq(km.points[0u64].greenwood_se, 0.75 * std.f64.sqrt(1.0 / 12.0), 1.0e-12)
+    assert km.points[1u64].n_risk == 2u64
+    assert approx_eq(km.points[1u64].survival, 0.375, 1.0e-12)
+    assert approx_eq(km.points[1u64].greenwood_se, 0.375 * std.f64.sqrt(7.0 / 12.0), 1.0e-12)
+    assert km.has_median
+    assert approx_eq(km.median_survival, 4.0, 1.0e-12)
+
+    let g1: Vec<SurvObs> = [
+        SurvObs { time: 2.0, event: true },
+        SurvObs { time: 2.0, event: true },
+        SurvObs { time: 4.0, event: false },
+        SurvObs { time: 6.0, event: true },
+    ]
+    let lr = log_rank_test(g0.view_of(), g1.view_of())?
+    assert approx_eq(lr.observed_0, 2.0, 1.0e-12)
+    assert approx_eq(lr.expected_0, 2.5, 1.0e-12)
+    assert approx_eq(lr.observed_1, 3.0, 1.0e-12)
+    assert approx_eq(lr.expected_1, 2.5, 1.0e-12)
+    // Variance: 15/28 (t=2) + 7/28 (t=4) + 7/28 (t=6) = 29/28; chi2 = 0.25 / (29/28) = 7/29
+    assert approx_eq(lr.variance, 29.0 / 28.0, 1.0e-12)
+    assert approx_eq(lr.chi2, 7.0 / 29.0, 1.0e-12)
+}
